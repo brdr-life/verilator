@@ -53,6 +53,9 @@
 %Error-UNSUPPORTED: t/t_force_struct_arraysel_unsup.v:87:25: Unsupported: reading an array element below a forced path of: 't.sf'
    87 |   assign qf = sf.arr[2].value;
       |                         ^~~~~
+%Error-UNSUPPORTED: t/t_force_struct_arraysel_unsup.v:132:20: Unsupported: non-constant array index reading a struct with a forced array element: 't.s2'
+  132 |   assign r = s2.arr[i-1];
+      |                    ^
 %Warning-SIDEEFFECT: t/t_force_struct_arraysel_unsup.v:119:22: Expression side effect may be mishandled
                                                              : ... Suggest use a temporary variable in place of this expression
   119 |     deassign sd.ar[3][2];
