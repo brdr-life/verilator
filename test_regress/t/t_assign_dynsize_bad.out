@@ -327,4 +327,48 @@
                                        : ... note: In instance 't'
   267 |     deassign fda;   
       |              ^~~
+%Error: t/t_assign_dynsize_bad.v:285:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'gqw'
+                                       : ... note: In instance 't'
+  285 |     force gqw[1][2][3] = 7'h55;   
+      |           ^~~
+%Error: t/t_assign_dynsize_bad.v:286:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'qa'
+                                       : ... note: In instance 't'
+  286 |     force gs.qa[1][2][3] = 7'h55;   
+      |              ^~
+%Error: t/t_assign_dynsize_bad.v:287:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'gqs'
+                                       : ... note: In instance 't'
+  287 |     force gqs[1].q[1] = 7'h55;   
+      |           ^~~
+%Error: t/t_assign_dynsize_bad.v:288:13: Dynamically-sized variable not allowed in release statement (IEEE 1800-2023 6.21): 'gqw'
+                                       : ... note: In instance 't'
+  288 |     release gqw[1][2][3];   
+      |             ^~~
+%Error: t/t_assign_dynsize_bad.v:289:16: Dynamically-sized variable not allowed in release statement (IEEE 1800-2023 6.21): 'qa'
+                                       : ... note: In instance 't'
+  289 |     release gs.qa[1][2][3];   
+      |                ^~
+%Error: t/t_assign_dynsize_bad.v:291:15: Dynamically-sized variable not allowed in procedural continuous assignment (IEEE 1800-2023 6.21): 'qa'
+                                       : ... note: In instance 't'
+  291 |     assign gs.qa[1][2][3] = 7'h55;   
+      |               ^~
+%Error: t/t_assign_dynsize_bad.v:292:14: Dynamically-sized variable not allowed in deassign statement (IEEE 1800-2023 6.21): 'gqw'
+                                       : ... note: In instance 't'
+  292 |     deassign gqw[1][2][3];   
+      |              ^~~
+%Error: t/t_assign_dynsize_bad.v:293:16: Dynamically-sized variable not allowed in procedural continuous assignment (IEEE 1800-2023 6.21): 'pq'
+                                       : ... note: In instance 't'
+  293 |     assign gfq[pq[0]][1] = 7'h55;   
+      |                ^~
+%Error: t/t_assign_dynsize_bad.v:293:15: Dynamically-sized variable not allowed in procedural continuous assignment (IEEE 1800-2023 6.21): 'gfq'
+                                       : ... note: In instance 't'
+  293 |     assign gfq[pq[0]][1] = 7'h55;   
+      |               ^
+%Error: t/t_assign_dynsize_bad.v:297:5: Dynamically-sized variable not allowed in non-blocking assignment (IEEE 1800-2023 6.21): 'gqw'
+                                      : ... note: In instance 't'
+  297 |     gqw[1][2][3] <= 7'h55;   
+      |     ^~~
+%Error: t/t_assign_dynsize_bad.v:300:10: Dynamically-sized variable not allowed in continuous assignment (IEEE 1800-2023 6.21): 'gca'
+                                       : ... note: In instance 't'
+  300 |   assign gca[1][2][0] = 7'h11;   
+      |          ^~~
 %Error: Exiting due to

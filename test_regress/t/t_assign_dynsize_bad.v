@@ -267,6 +267,37 @@ module t (
     deassign fda;  // Error
     // verilator lint_on IEEEMAYDEPRECATE
   end
+
+  // A fixed array or struct between dynamically sized levels is reported once per target
+  typedef logic [6:0] gw_t[*];
+  typedef gw_t gwrow_t[3:2];
+  typedef logic [6:0] ga_t[int];
+  typedef ga_t garow_t[3:2];
+  typedef struct {
+    garow_t qa[$];
+    logic [6:0] q[$];
+  } gdyn_t;
+  gwrow_t gqw[$];
+  gdyn_t gs;
+  gdyn_t gqs[$];
+  logic [6:0] gfq[2][$];
+  initial begin
+    force gqw[1][2][3] = 7'h55;  // Error
+    force gs.qa[1][2][3] = 7'h55;  // Error
+    force gqs[1].q[1] = 7'h55;  // Error
+    release gqw[1][2][3];  // Error
+    release gs.qa[1][2][3];  // Error
+    // verilator lint_off IEEEMAYDEPRECATE
+    assign gs.qa[1][2][3] = 7'h55;  // Error
+    deassign gqw[1][2][3];  // Error
+    assign gfq[pq[0]][1] = 7'h55;  // Error twice, the index is another path
+    // verilator lint_on IEEEMAYDEPRECATE
+  end
+  always @(posedge clk) begin
+    gqw[1][2][3] <= 7'h55;  // Error
+  end
+  logic [6:0] gca[][3:2][$];
+  assign gca[1][2][0] = 7'h11;  // Error
 endmodule
 
 interface FIfc;

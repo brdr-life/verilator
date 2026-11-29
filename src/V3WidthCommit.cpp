@@ -62,6 +62,7 @@ class WidthCommitVisitor final : public VNVisitor {
     bool m_contReads = false;  // Check read continuous automatic variables
     bool m_procCont = false;  // In a force, release or procedural continuous assignment
     bool m_dynsizedelem = false;  // Under an element of a dynamically sized variable, not itself
+    size_t m_lifetimeErrs = 0;  // Count of lifetime errors, to report each select path once
     VMemberMap m_memberMap;  // Member names cached for fast lookup
     bool m_taskRefWarn = true;  // Allow task reference warnings
     bool m_underSel = false;  // Under a MemberRef handle or what a Sel reads, unless m_contReads
@@ -177,6 +178,7 @@ private:
                 varType = "Dynamically-sized";
             if (!varType.empty()) {
                 UINFO(1, "    Related var dtype: " << varDtp);
+                ++m_lifetimeErrs;
                 nodep->v3error(varType << " variable not allowed in " << m_contNbap
                                        << " (IEEE 1800-2023 6.21): " << varp->prettyNameQ());
             }
@@ -188,6 +190,7 @@ private:
         if (m_underSel || !m_contNbap || !m_dynsizedelem) return;
         if (!nodep->isLValue() && !m_contReads) return;
         if (!nodep->dtypep()->skipRefp()->isDynamicallySized()) return;
+        ++m_lifetimeErrs;
         nodep->v3error("Dynamically-sized variable not allowed in "
                        << m_contNbap << " (IEEE 1800-2023 6.21): " << namep->prettyNameQ());
     }
@@ -658,15 +661,21 @@ private:
         iterateChildren(nodep);
         editDType(nodep);
     }
+    // A select path is reported once, at its innermost level with a lifetime error, so for
+    // example a fixed array between two dynamically sized ones does not report both of them
     void visit(AstStructSel* nodep) override {
+        const size_t lifetimeErrs = m_lifetimeErrs;
         iterateChildren(nodep);
         editDType(nodep);
-        selLifetimeCheck(nodep, nodep);
+        if (m_lifetimeErrs == lifetimeErrs) selLifetimeCheck(nodep, nodep);
     }
     void visit(AstArraySel* nodep) override {
-        iterateChildren(nodep);
+        const size_t lifetimeErrs = m_lifetimeErrs;
+        iterateAndNextNull(nodep->fromp());
+        const bool fromReported = m_lifetimeErrs != lifetimeErrs;
+        iterateAndNextNull(nodep->bitp());
         editDType(nodep);
-        selLifetimeCheck(nodep, nodep->baseFromp(/* overMembers: */ false));
+        if (!fromReported) selLifetimeCheck(nodep, nodep->baseFromp(/* overMembers: */ false));
     }
     void visit(AstSel* nodep) override {
         {
