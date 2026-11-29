@@ -211,4 +211,96 @@
                                        : ... note: In instance 't'
   172 |     assign pr = paa[0][0];   
       |                    ^
+%Error: t/t_assign_dynsize_bad.v:200:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  200 |     force fq[1] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:201:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fd'
+                                       : ... note: In instance 't'
+  201 |     force fd[1] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:202:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fa'
+                                       : ... note: In instance 't'
+  202 |     force fa[3] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:203:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fw'
+                                       : ... note: In instance 't'
+  203 |     force fw[3] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:204:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  204 |     force fq[1][5:3] = 3'h5;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:205:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  205 |     force fq[$] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:206:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  206 |     force fq[$-1] = 7'h55;   
+      |           ^~
+%Error: t/t_assign_dynsize_bad.v:207:11: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'fqr'
+                                       : ... note: In instance 't'
+  207 |     force fqr[$][2] = 7'h55;   
+      |           ^~~
+%Error: t/t_assign_dynsize_bad.v:209:13: Dynamically-sized variable not allowed in release statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  209 |     release fq[1];   
+      |             ^~
+%Error: t/t_assign_dynsize_bad.v:210:13: Dynamically-sized variable not allowed in release statement (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  210 |     release fq[$];   
+      |             ^~
+%Error: t/t_assign_dynsize_bad.v:217:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'q'
+                                       : ... note: In instance 't'
+  217 |     force fs.q[1] = 7'h55;   
+      |              ^
+%Error: t/t_assign_dynsize_bad.v:218:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'd'
+                                       : ... note: In instance 't'
+  218 |     force fs.d[1] = 7'h55;   
+      |              ^
+%Error: t/t_assign_dynsize_bad.v:219:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'a'
+                                       : ... note: In instance 't'
+  219 |     force fs.a[3] = 7'h55;   
+      |              ^
+%Error: t/t_assign_dynsize_bad.v:220:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'w'
+                                       : ... note: In instance 't'
+  220 |     force fs.w[3] = 7'h55;   
+      |              ^
+%Error: t/t_assign_dynsize_bad.v:221:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'ar'
+                                       : ... note: In instance 't'
+  221 |     force fs.ar[3][2] = 7'h55;   
+      |              ^~
+%Error: t/t_assign_dynsize_bad.v:222:14: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'qr'
+                                       : ... note: In instance 't'
+  222 |     force fs.qr[$][2] = 7'h55;   
+      |              ^~
+%Error: t/t_assign_dynsize_bad.v:223:16: Dynamically-sized variable not allowed in release statement (IEEE 1800-2023 6.21): 'a'
+                                       : ... note: In instance 't'
+  223 |     release fs.a[3];   
+      |                ^
+%Error: t/t_assign_dynsize_bad.v:228:22: Dynamically-sized variable not allowed in force statement (IEEE 1800-2023 6.21): 'w'
+                                       : ... note: In instance 't'
+  228 |   initial force fifc.w[3][2] = 7'h55;   
+      |                      ^
+%Error: t/t_assign_dynsize_bad.v:235:14: Class non-static variable not allowed in force statement (IEEE 1800-2023 6.21): 'p'
+                                       : ... note: In instance 't'
+  235 |     force fc.p = 7'h55;   
+      |              ^
+%Error: t/t_assign_dynsize_bad.v:236:14: Class non-static variable not allowed in force statement (IEEE 1800-2023 6.21): 'pa'
+                                       : ... note: In instance 't'
+  236 |     force fc.pa[2] = 7'h55;   
+      |              ^~
+%Error: t/t_assign_dynsize_bad.v:237:23: Class non-static variable not allowed in force statement (IEEE 1800-2023 6.21): 'pa'
+                                       : ... note: In instance 't'
+  237 |     if (fen) force fc.pa = ff2;   
+      |                       ^~
+%Error: t/t_assign_dynsize_bad.v:238:16: Class non-static variable not allowed in release statement (IEEE 1800-2023 6.21): 'p'
+                                       : ... note: In instance 't'
+  238 |     release fc.p;   
+      |                ^
+%Error: t/t_assign_dynsize_bad.v:244:11: Automatic lifetime variable not allowed in force statement (IEEE 1800-2023 6.21): 'fav'
+                                       : ... note: In instance 't'
+  244 |     force fav = 7'h55;   
+      |           ^~~
 %Error: Exiting due to
