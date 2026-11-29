@@ -303,4 +303,12 @@
                                        : ... note: In instance 't'
   244 |     force fav = 7'h55;   
       |           ^~~
+%Error: t/t_assign_dynsize_bad.v:251:12: Dynamically-sized variable not allowed in procedural continuous assignment (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  251 |     assign fq[$] = 7'h55;   
+      |            ^~
+%Error: t/t_assign_dynsize_bad.v:252:18: Dynamically-sized variable not allowed in procedural continuous assignment (IEEE 1800-2023 6.21): 'fq'
+                                       : ... note: In instance 't'
+  252 |     assign fpr = fq[$];   
+      |                  ^~
 %Error: Exiting due to
