@@ -32,6 +32,7 @@ module t (
     nq[i][7:0] <= 1;  // Error
     nq[0] <= 1;  // Error
     nq[0][7:0] <= 1;  // Error
+    nq[$] <= 1;  // Error
   end
 
   int nd[];
@@ -109,6 +110,7 @@ module t (
   assign cq2 = cq;  // OK
   assign cq[0] = 1;  // Error
   assign cq[1][7:0] = 1;  // Error
+  assign cq[$] = 1;  // Error
 
   int cd[];
   int cd2[];
@@ -157,6 +159,7 @@ module t (
     assign pq2 = pq;  // OK
     assign pq[0] = 1;  // Error
     assign pr = pq[0];  // Error
+    assign pr = pq[$];  // Error
     assign pr8 = pq[0][7:0];  // Error
     assign pbit = pb[pq[0]];  // Error
     assign ps2 = ps;  // OK
@@ -169,4 +172,134 @@ module t (
     assign pr = paa[0][0];  // Error
     // verilator lint_on IEEEMAYDEPRECATE
   end
+  // Force and release statements, also procedural continuous assignments (IEEE 1800-2023
+  // 10.6.2), and so also not of non-static class properties nor automatic variables
+  typedef logic [6:0] frow_t[3:2];
+  typedef struct {
+    logic [6:0] q[$];
+    logic [6:0] d[];
+    logic [6:0] a[int];
+    logic [6:0] w[*];
+    frow_t ar[int];
+    frow_t qr[$];
+    frow_t f;
+  } fdyn_t;
+  class FCls;
+    logic [6:0] p;
+    frow_t pa;
+  endclass
+
+  logic [6:0] fq[$];
+  logic [6:0] fd[];
+  logic [6:0] fa[int];
+  logic [6:0] fw[*];
+  frow_t fqr[$];
+  frow_t ff;
+  initial begin
+    force ff[2] = 7'h55;  // OK
+    force fq[1] = 7'h55;  // Error
+    force fd[1] = 7'h55;  // Error
+    force fa[3] = 7'h55;  // Error
+    force fw[3] = 7'h55;  // Error
+    force fq[1][5:3] = 3'h5;  // Error
+    force fq[$] = 7'h55;  // Error
+    force fq[$-1] = 7'h55;  // Error
+    force fqr[$][2] = 7'h55;  // Error
+    release ff[2];  // OK
+    release fq[1];  // Error
+    release fq[$];  // Error
+  end
+
+  // Also of struct members
+  fdyn_t fs;
+  initial begin
+    force fs.f[2] = 7'h55;  // OK
+    force fs.q[1] = 7'h55;  // Error
+    force fs.d[1] = 7'h55;  // Error
+    force fs.a[3] = 7'h55;  // Error
+    force fs.w[3] = 7'h55;  // Error
+    force fs.ar[3][2] = 7'h55;  // Error
+    force fs.qr[$][2] = 7'h55;  // Error
+    release fs.a[3];  // Error
+  end
+
+  // Also of interface members
+  FIfc fifc ();
+  initial force fifc.w[3][2] = 7'h55;  // Error
+
+  // Non-static class properties, also in a conditional statement
+  FCls fc;
+  frow_t ff2;
+  bit fen;
+  initial begin
+    force fc.p = 7'h55;  // Error
+    force fc.pa[2] = 7'h55;  // Error
+    if (fen) force fc.pa = ff2;  // Error
+    release fc.p;  // Error
+  end
+
+  // Automatic variables
+  initial begin
+    automatic logic [6:0] fav;
+    force fav = 7'h55;  // Error
+  end
+
+  // Also back-indexed queue elements in procedural continuous assignments
+  logic [6:0] fpr;
+  initial begin
+    // verilator lint_off IEEEMAYDEPRECATE
+    assign fq[$] = 7'h55;  // Error
+    assign fpr = fq[$];  // Error
+    // verilator lint_on IEEEMAYDEPRECATE
+  end
+
+  // Deassign statements
+  initial begin
+    // verilator lint_off IEEEMAYDEPRECATE
+    deassign fq[1];  // Error
+    deassign fs.a[3];  // Error
+    deassign fc.p;  // Error
+    // verilator lint_on IEEEMAYDEPRECATE
+  end
+  initial begin
+    automatic logic [6:0] fda;
+    // verilator lint_off IEEEMAYDEPRECATE
+    deassign fda;  // Error
+    // verilator lint_on IEEEMAYDEPRECATE
+  end
+
+  // A fixed array or struct between dynamically sized levels is reported once per target
+  typedef logic [6:0] gw_t[*];
+  typedef gw_t gwrow_t[3:2];
+  typedef logic [6:0] ga_t[int];
+  typedef ga_t garow_t[3:2];
+  typedef struct {
+    garow_t qa[$];
+    logic [6:0] q[$];
+  } gdyn_t;
+  gwrow_t gqw[$];
+  gdyn_t gs;
+  gdyn_t gqs[$];
+  logic [6:0] gfq[2][$];
+  initial begin
+    force gqw[1][2][3] = 7'h55;  // Error
+    force gs.qa[1][2][3] = 7'h55;  // Error
+    force gqs[1].q[1] = 7'h55;  // Error
+    release gqw[1][2][3];  // Error
+    release gs.qa[1][2][3];  // Error
+    // verilator lint_off IEEEMAYDEPRECATE
+    assign gs.qa[1][2][3] = 7'h55;  // Error
+    deassign gqw[1][2][3];  // Error
+    assign gfq[pq[0]][1] = 7'h55;  // Error twice, the index is another path
+    // verilator lint_on IEEEMAYDEPRECATE
+  end
+  always @(posedge clk) begin
+    gqw[1][2][3] <= 7'h55;  // Error
+  end
+  logic [6:0] gca[][3:2][$];
+  assign gca[1][2][0] = 7'h11;  // Error
 endmodule
+
+interface FIfc;
+  logic [6:0] w[*][3:2];
+endinterface

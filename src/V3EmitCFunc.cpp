@@ -241,9 +241,20 @@ bool EmitCFunc::displayEmitHeader(AstNode* nodep) {
 void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullptr for AstScan
                             const string& vformat, AstNode* exprsp, bool isScan) {
     // Check format, if it exists
-    const bool exprFormat = fmtp && fmtp->exprFormat();
-    bool needsScope = exprFormat;
-    bool needsTimescale = exprFormat;
+    AstNode* formatp = nullptr;  // Runtime format expression
+    if (fmtp && fmtp->exprFormat()) {
+        UASSERT_OBJ(exprsp, nodep, "Missing format expression");
+        formatp = exprsp;
+        exprsp = exprsp->nextp();
+    } else if (const AstFScanF* const scanp = VN_CAST(nodep, FScanF)) {
+        formatp = scanp->formatp();
+    } else if (const AstSScanF* const scanp = VN_CAST(nodep, SScanF)) {
+        formatp = scanp->formatp();
+    }
+    const bool exprFormat = formatp != nullptr;
+    // Scans have no %m, and only $sscanf knows its time unit
+    bool needsScope = fmtp && exprFormat;
+    bool needsTimescale = exprFormat && (!isScan || VN_IS(nodep, SScanF));
     int formatArgs = 0;
     if (!exprFormat) {
         // Check display and argument count to head-off later runtime issues
@@ -284,10 +295,8 @@ void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullp
     const bool isStmt = displayEmitHeader(nodep);
 
     if (exprFormat) {
-        UASSERT_OBJ(exprsp, nodep, "Missing format expression");
-        iterateConst(exprsp);
-        emitDatap(exprsp);
-        exprsp = exprsp->nextp();
+        iterateConst(formatp);
+        emitDatap(formatp);
     } else {
         ofp()->putsQuoted(vformat);
     }
@@ -432,8 +441,24 @@ void EmitCFunc::emitCvtPackStr(AstNode* nodep) {
     if (const AstConst* const constp = VN_CAST(nodep, Const)) {
         emitConstantString(constp);
     } else if (VN_IS(nodep->dtypep(), StreamDType)) {
-        putnbs(nodep, "VL_CVT_PACK_STR_ND(");
-        iterateAndNextConstNull(nodep);
+        const AstNodeStream* const streamp = VN_AS(nodep, NodeStream);
+        const AstNodeDType* const elemDtp
+            = streamp->lhsp()->dtypep()->skipRefp()->subDTypep()->skipRefp();
+        if (elemDtp->isIntegralOrPacked()) {
+            // A queue or dynamic array of packed elements, as V3Width packs fixed-size operands
+            putnbs(nodep, "VL_CVT_PACK_STR_NR(");
+            puts(cvtToStr(elemDtp->width()));
+            puts(", ");
+            puts(VN_IS(streamp, StreamL) ? cvtToStr(VN_AS(streamp->rhsp(), Const)->toUInt())
+                                         : "0");
+            puts(", ");
+            iterateAndNextConstNull(streamp->lhsp());
+        } else {
+            UASSERT_OBJ(elemDtp->isString() && VN_IS(streamp, StreamR), nodep,
+                        "Stream assigned to a string should be unsupported in V3Width");
+            putnbs(nodep, "VL_CVT_PACK_STR_ND(");
+            iterateAndNextConstNull(nodep);
+        }
         puts(")");
     } else {
         putnbs(nodep, "VL_CVT_PACK_STR_N");

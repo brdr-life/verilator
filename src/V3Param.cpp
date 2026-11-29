@@ -148,7 +148,7 @@ public:
             m_modParams.insert({hierOpt.second.origName(), {}});
         }
         for (AstNodeModule* const modp : nodep->modulespList()) {
-            if (hierOpts.find(modp->prettyName()) != hierOpts.end()) {
+            if (hierOpts.find(modp->name()) != hierOpts.end()) {
                 m_hierBlockMod.emplace(modp->name(), modp);
             }
             // Recursive hierarchical module may change its name, so we have to match its origName.
@@ -284,6 +284,13 @@ public:
     }
 };
 
+// A pin through a generate block, unlinked before V3Param elaborates it (see ParamTop)
+static AstVarXRef* unlinkedGenBlockPinRef(AstNode* exprp) {
+    while (const AstNodePreSel* const selp = VN_CAST(exprp, NodePreSel)) exprp = selp->fromp();
+    AstVarXRef* const xrefp = VN_CAST(exprp, VarXRef);
+    return xrefp && !xrefp->varp() && xrefp->containsGenBlock() ? xrefp : nullptr;
+}
+
 //######################################################################
 // Remove parameters from cells and build new modules
 
@@ -407,10 +414,16 @@ class ParamProcessor final {
         return st;
     }
 
-    static bool isAggregateParamValue(const AstNode* nodep) {
-        return VN_IS(nodep, ConsArray) || VN_IS(nodep, ConsStruct);
+    template <typename T_Cons>
+    static string consItemsString(const T_Cons* consp) {
+        string key = "{";
+        for (const auto* const itemp : consp->itemspList()) {
+            if (itemp->keyp()) key += paramValueString(itemp->keyp()) + ":";
+            key += paramValueString(itemp->valuep()) + ",";
+        }
+        if (consp->defaultp()) key += "default:" + paramValueString(consp->defaultp()) + ",";
+        return key + "}";
     }
-
     static string paramValueString(const AstNode* nodep) {
         if (const AstRefDType* const refp = VN_CAST(nodep, RefDType)) {
             nodep = refp->skipRefToNonRefp();
@@ -485,6 +498,14 @@ class ParamProcessor final {
                 key += ",";
             }
             key += "}";
+        } else if (const AstConsDynArray* const consp = VN_CAST(nodep, ConsDynArray)) {
+            key += consItemsString(consp);
+        } else if (const AstConsQueue* const consp = VN_CAST(nodep, ConsQueue)) {
+            key += consItemsString(consp);
+        } else if (const AstConsAssoc* const consp = VN_CAST(nodep, ConsAssoc)) {
+            key += consItemsString(consp);
+        } else if (const AstConsWildcard* const consp = VN_CAST(nodep, ConsWildcard)) {
+            key += consItemsString(consp);
         } else if (const AstClassRefDType* const classRefp = VN_CAST(nodep, ClassRefDType)) {
             // For parameterized class types, use the original class name (without specialization
             // suffix) plus the actual type parameter values. This ensures equivalent class types
@@ -538,7 +559,7 @@ class ParamProcessor final {
             // With the items, as prettyDTypeName() omits them, yet a specialization of a class
             // may declare an enumeration of the same name with other values
             key += " enum {";
-            for (const AstEnumItem* const itemp : dtypep->itemspList()) {
+            for (const AstEnumItem* const itemp : dtypep->originalOrThisDTypep()->itemspList()) {
                 const AstConst* const constp = VN_CAST(itemp->valuep(), Const);
                 key += itemp->name() + "=" + (constp ? constp->num().ascii() : "?") + ";";
             }
@@ -1500,6 +1521,125 @@ class ParamProcessor final {
         any_overridesr = true;
     }
 
+    // Return a parameter value widthed to the parameter's type and with other parameters
+    // substituted, so equal values are named alike; null if not yet computable.
+    AstConst* normedParamValue(AstVar* modvarp, AstNode* valuep, AstPin* paramsp,
+                               AstNodeModule* srcModp) {
+        AstConst* normedp = nullptr;
+        AstVar* cloneVarp = modvarp->cloneTree(false);
+        bool cloneVarpUnresolved = false;
+        if (AstNode* const oldValuep = cloneVarp->valuep()) {
+            oldValuep->unlinkFrBack();
+            VL_DO_DANGLING(oldValuep->deleteTree(), oldValuep);
+        }
+        cloneVarp->valuep(valuep->cloneTree(false));
+        if (AstNodeDType* const origDTypep = modvarp->subDTypep()) {
+            // Attach clone under cloneVarp so the root has a back pointer.
+            if (cloneVarp->childDTypep()) cloneVarp->childDTypep()->unlinkFrBack()->deleteTree();
+            cloneVarp->childDTypep(origDTypep->cloneTree(false));
+            cloneVarp->dtypep(nullptr);
+            // Inline param refs so widthing doesn't touch the template (#7411).
+            constexpr int maxSubstIters = 1000;
+            for (int it = 0; it < maxSubstIters; ++it) {
+                bool any = false;
+                cloneVarp->foreach([&](AstVarRef* varrefp) {
+                    AstVar* const targetp = varrefp->varp();
+                    AstNode* replacep = nullptr;
+                    for (AstPin* const pp : VNList<AstPin>{paramsp}) {
+                        if (pp->modVarp() == targetp) {
+                            // A pattern or array override names the value too
+                            if (VN_IS(pp->exprp(), Const) || VN_IS(pp->exprp(), Pattern)
+                                || VN_IS(pp->exprp(), ConsArray)) {
+                                replacep = pp->exprp()->cloneTree(false);
+                            }
+                            break;
+                        }
+                    }
+                    if (!replacep && targetp->valuep()) {
+                        replacep = targetp->valuep()->cloneTree(false);
+                    }
+                    // An inlined pattern takes the type of its parameter
+                    AstPattern* const patp = VN_CAST(replacep, Pattern);
+                    if (patp && !patp->childDTypep() && targetp->childDTypep()) {
+                        patp->childDTypep(targetp->childDTypep()->cloneTree(false));
+                    }
+                    if (replacep) {
+                        varrefp->replaceWith(replacep);
+                        VL_DO_DANGLING(varrefp->deleteTree(), varrefp);
+                        any = true;
+                    }
+                });
+                // Replace RefDType to a ParamTypeDType with pin override
+                // or the paramtype's default so constify below does not
+                // reach into the template.  Collect then replace in
+                // reverse so descendants aren't freed early.
+                std::vector<std::pair<AstRefDType*, AstNodeDType*>> toReplace;
+                cloneVarp->foreach([&](AstRefDType* refp) {
+                    AstParamTypeDType* const ptdp = VN_CAST(refp->refDTypep(), ParamTypeDType);
+                    if (!ptdp) return;
+                    AstPin* overridePinp = nullptr;
+                    for (AstPin* const pp : VNList<AstPin>{paramsp}) {
+                        if (pp->modPTypep() == ptdp) {
+                            overridePinp = pp;
+                            break;
+                        }
+                    }
+                    AstNodeDType* const substp = overridePinp
+                                                     ? VN_CAST(overridePinp->exprp(), NodeDType)
+                                                     : ptdp->subDTypep();
+                    if (substp) toReplace.emplace_back(refp, substp);
+                });
+                for (auto it = toReplace.rbegin(); it != toReplace.rend(); ++it) {
+                    AstRefDType* const refp = it->first;
+                    refp->replaceWith(it->second->cloneTree(false));
+                    VL_DO_DANGLING(refp->deleteTree(), refp);
+                    any = true;
+                }
+                if (!any) break;
+            }
+            // Skip the widthing constify if anything left can't be evaluated here: a
+            // reference, as to a variable or around a cycle, an unresolved type
+            // parameter, or a type or enum item of the template
+            cloneVarp->foreach([&](AstNode* np) {
+                if (VN_IS(np, VarRef)) {
+                    cloneVarpUnresolved = true;
+                    return;
+                }
+                if (AstEnumItemRef* const itemRefp = VN_CAST(np, EnumItemRef)) {
+                    if (V3LinkDotIfaceCapture::findOwnerModule(itemRefp->itemp()) == srcModp) {
+                        cloneVarpUnresolved = true;
+                    }
+                    return;
+                }
+                AstRefDType* const refp = VN_CAST(np, RefDType);
+                if (!refp) return;
+                if (VN_IS(refp->refDTypep(), ParamTypeDType)) {
+                    UINFO(5, "  cellPinCleanup: skip normedNamep "
+                             "(unresolved RefDType->ParamTypeDType) param="
+                                 << modvarp->prettyNameQ());
+                    cloneVarpUnresolved = true;
+                }
+                // A type declared in the template must not be widthed there
+                if (V3LinkDotIfaceCapture::findOwnerModule(refp->typedefp()) == srcModp
+                    || V3LinkDotIfaceCapture::findOwnerModule(refp->refDTypep()) == srcModp) {
+                    cloneVarpUnresolved = true;
+                }
+            });
+        }
+        if (!cloneVarpUnresolved) {
+            V3Const::constifyParamsEdit(cloneVarp);
+            cleanTwoStateParamValue(cloneVarp);
+            if (AstConst* const widthedp = VN_CAST(cloneVarp->valuep(), Const)) {
+                // Stamp the port's type so equal values hash the same.
+                if (cloneVarp->dtypep()) widthedp->dtypep(cloneVarp->dtypep());
+                widthedp->unlinkFrBack();
+                normedp = widthedp;
+            }
+        }
+        VL_DO_DANGLING(cloneVarp->deleteTree(), cloneVarp);
+        return normedp;
+    }
+
     // Name the specialization by a value pin, or prepare a type pin, noting in
     // overridingTypePinsr whether it differs from the default
     void cellPinCleanup(AstNode* nodep, AstPin* pinp, AstPin* paramsp, AstNodeModule* srcModp,
@@ -1519,7 +1659,7 @@ class ParamProcessor final {
             } else {
                 UINFO(9, "cellPinCleanup: before constify " << pinp << " " << modvarp);
                 V3Const::constifyParamsEdit(pinp->exprp());
-                if (isAggregateParamValue(pinp->exprp())) {
+                if (VN_IS(pinp->exprp(), NodeCons)) {
                     nameByPinValue(pinp, srcModp, modvarp, longnamer, any_overridesr);
                     return;
                 }
@@ -1554,122 +1694,7 @@ class ParamProcessor final {
                 // Width the pin to the port's type so equal values hash the same (#5479).
                 AstConst* normedNamep = nullptr;
                 if (exprp && !exprp->num().isDouble() && !exprp->num().isString()) {
-                    AstVar* cloneVarp = modvarp->cloneTree(false);
-                    bool cloneVarpUnresolved = false;
-                    if (AstNode* const oldValuep = cloneVarp->valuep()) {
-                        oldValuep->unlinkFrBack();
-                        VL_DO_DANGLING(oldValuep->deleteTree(), oldValuep);
-                    }
-                    cloneVarp->valuep(exprp->cloneTree(false));
-                    if (AstNodeDType* const origDTypep = modvarp->subDTypep()) {
-                        // Attach clone under cloneVarp so the root has a back pointer.
-                        if (cloneVarp->childDTypep())
-                            cloneVarp->childDTypep()->unlinkFrBack()->deleteTree();
-                        cloneVarp->childDTypep(origDTypep->cloneTree(false));
-                        cloneVarp->dtypep(nullptr);
-                        // Inline param refs so widthing doesn't touch the template (#7411).
-                        constexpr int maxSubstIters = 1000;
-                        for (int it = 0; it < maxSubstIters; ++it) {
-                            bool any = false;
-                            cloneVarp->foreach([&](AstVarRef* varrefp) {
-                                AstVar* const targetp = varrefp->varp();
-                                AstNode* replacep = nullptr;
-                                for (AstPin* const pp : VNList<AstPin>{paramsp}) {
-                                    if (pp->modVarp() == targetp) {
-                                        // A pattern or array override names the value too
-                                        if (VN_IS(pp->exprp(), Const)
-                                            || VN_IS(pp->exprp(), Pattern)
-                                            || VN_IS(pp->exprp(), ConsArray)) {
-                                            replacep = pp->exprp()->cloneTree(false);
-                                        }
-                                        break;
-                                    }
-                                }
-                                if (!replacep && targetp->valuep()) {
-                                    replacep = targetp->valuep()->cloneTree(false);
-                                }
-                                // An inlined pattern takes the type of its parameter
-                                AstPattern* const patp = VN_CAST(replacep, Pattern);
-                                if (patp && !patp->childDTypep() && targetp->childDTypep()) {
-                                    patp->childDTypep(targetp->childDTypep()->cloneTree(false));
-                                }
-                                if (replacep) {
-                                    varrefp->replaceWith(replacep);
-                                    VL_DO_DANGLING(varrefp->deleteTree(), varrefp);
-                                    any = true;
-                                }
-                            });
-                            // Replace RefDType to a ParamTypeDType with pin override
-                            // or the paramtype's default so constify below does not
-                            // reach into the template.  Collect then replace in
-                            // reverse so descendants aren't freed early.
-                            std::vector<std::pair<AstRefDType*, AstNodeDType*>> toReplace;
-                            cloneVarp->foreach([&](AstRefDType* refp) {
-                                AstParamTypeDType* const ptdp
-                                    = VN_CAST(refp->refDTypep(), ParamTypeDType);
-                                if (!ptdp) return;
-                                AstPin* overridePinp = nullptr;
-                                for (AstPin* const pp : VNList<AstPin>{paramsp}) {
-                                    if (pp->modPTypep() == ptdp) {
-                                        overridePinp = pp;
-                                        break;
-                                    }
-                                }
-                                AstNodeDType* const substp
-                                    = overridePinp ? VN_CAST(overridePinp->exprp(), NodeDType)
-                                                   : ptdp->subDTypep();
-                                if (substp) toReplace.emplace_back(refp, substp);
-                            });
-                            for (auto it = toReplace.rbegin(); it != toReplace.rend(); ++it) {
-                                AstRefDType* const refp = it->first;
-                                refp->replaceWith(it->second->cloneTree(false));
-                                VL_DO_DANGLING(refp->deleteTree(), refp);
-                                any = true;
-                            }
-                            if (!any) break;
-                        }
-                        // Skip the widthing constify if anything left can't be evaluated here: a
-                        // reference, as to a variable or around a cycle, an unresolved type
-                        // parameter, or a type or enum item of the template
-                        cloneVarp->foreach([&](AstNode* np) {
-                            if (VN_IS(np, VarRef)) {
-                                cloneVarpUnresolved = true;
-                                return;
-                            }
-                            if (AstEnumItemRef* const itemRefp = VN_CAST(np, EnumItemRef)) {
-                                if (V3LinkDotIfaceCapture::findOwnerModule(itemRefp->itemp())
-                                    == srcModp) {
-                                    cloneVarpUnresolved = true;
-                                }
-                                return;
-                            }
-                            AstRefDType* const refp = VN_CAST(np, RefDType);
-                            if (!refp) return;
-                            if (VN_IS(refp->refDTypep(), ParamTypeDType)) {
-                                UINFO(5, "  cellPinCleanup: skip normedNamep "
-                                         "(unresolved RefDType->ParamTypeDType) pin="
-                                             << pinp->prettyNameQ());
-                                cloneVarpUnresolved = true;
-                            }
-                            // A type declared in the template must not be widthed there
-                            if (V3LinkDotIfaceCapture::findOwnerModule(refp->typedefp()) == srcModp
-                                || V3LinkDotIfaceCapture::findOwnerModule(refp->refDTypep())
-                                       == srcModp) {
-                                cloneVarpUnresolved = true;
-                            }
-                        });
-                    }
-                    if (!cloneVarpUnresolved) {
-                        V3Const::constifyParamsEdit(cloneVarp);
-                        cleanTwoStateParamValue(cloneVarp);
-                        if (AstConst* const widthedp = VN_CAST(cloneVarp->valuep(), Const)) {
-                            // Stamp the port's type so equal values hash the same.
-                            if (cloneVarp->dtypep()) widthedp->dtypep(cloneVarp->dtypep());
-                            widthedp->unlinkFrBack();
-                            normedNamep = widthedp;
-                        }
-                    }
-                    VL_DO_DANGLING(cloneVarp->deleteTree(), cloneVarp);
+                    normedNamep = normedParamValue(modvarp, exprp, paramsp, srcModp);
                 }
                 AstConst* const namingExprp = normedNamep ? normedNamep : exprp;
                 if (!exprp) {
@@ -1797,6 +1822,41 @@ class ParamProcessor final {
         }
     }
 
+    // Elaborated generate block of the given name among the items, in an implied block or not
+    static AstGenBlock* findGenBlock(AstNode* itemsp, const string& name) {
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            if (AstGenBlock* const blockp = VN_CAST(itemp, GenBlock)) {
+                if (blockp->implied()) {
+                    if (AstGenBlock* const foundp = findGenBlock(blockp->itemsp(), name)) {
+                        return foundp;
+                    }
+                } else if (blockp->name() == name) {
+                    return blockp;
+                }
+            }
+        }
+        return nullptr;
+    }
+    // Link a pin through a generate block to the interface in the elaborated block
+    // Returns false if not found, which V3LinkDot reports when it relinks the pin
+    bool relinkGenBlockPin(AstNode* exprp) {
+        AstVarXRef* const xrefp = unlinkedGenBlockPinRef(exprp);
+        if (!xrefp) return true;
+        AstNode* itemsp = m_modp->stmtsp();
+        string remaining = xrefp->dotted();
+        while (!remaining.empty()) {
+            const size_t dotPos = remaining.find('.');
+            const AstGenBlock* const blockp = findGenBlock(itemsp, remaining.substr(0, dotPos));
+            if (!blockp) return false;
+            itemsp = blockp->itemsp();
+            remaining = dotPos == string::npos ? "" : remaining.substr(dotPos + 1);
+        }
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            AstVar* const varp = VN_CAST(itemp, Var);
+            if (varp && varp->name() == xrefp->name()) xrefp->varp(varp);
+        }
+        return xrefp->varp();
+    }
     void cellInterfaceCleanup(AstPin* pinsp, AstNodeModule* srcModp, string& longnamer,
                               bool& any_overridesr, IfaceRefRefs& ifaceRefRefs) {
         for (AstPin* const pinp : VNList<AstPin>{pinsp}) {
@@ -1814,6 +1874,7 @@ class ParamProcessor final {
                     UINFO(9, "Skipping interface cleanup for CellArrayRef pin: " << pinp);
                     continue;
                 }
+                if (!relinkGenBlockPin(pinp->exprp())) continue;
                 AstIfaceRefDType* pinIrefp = nullptr;
                 // Pin is a VarRef to a var of (possibly arrayed) iface type.
                 if (const AstNodeVarRef* const vrp = VN_CAST(exprp, NodeVarRef)) {
@@ -2087,7 +2148,7 @@ class ParamProcessor final {
                 // An untyped pattern can't be folded without its parameter's type
                 const AstPattern* const patternp = VN_CAST(pinp->exprp(), Pattern);
                 if (patternp && !patternp->childDTypep()) continue;
-                if (!VN_IS(pinp->exprp(), Const) && !isAggregateParamValue(pinp->exprp())) {
+                if (!VN_IS(pinp->exprp(), Const) && !VN_IS(pinp->exprp(), NodeCons)) {
                     // The pin, so a conditional of patterns is typed as an override's value
                     V3Const::constifyParamsEdit(pinp);
                 }
@@ -2128,6 +2189,13 @@ class ParamProcessor final {
         if (VN_IS(nodep, Cell) && nestedDefparamp(srcModp)) {
             // Defparams may give each instance different values (see nodeDeparam)
             longname += "__Vdefparam" + V3Hash{srcModp->someInstanceName()}.toString();
+            any_overrides = true;
+        }
+        if (VN_IS(nodep, Cell) && srcModp->hasUpwardRef()) {
+            // Upward references may resolve differently from each enclosing generate block
+            const string& instName = srcModp->someInstanceName();
+            const string genPath = instName.substr(0, instName.rfind('.'));
+            longname += "__Vup" + V3Hash{m_modp->name() + genPath}.toString();
             any_overrides = true;
         }
 
@@ -3188,10 +3256,14 @@ class ParamVisitor final : public VNVisitor {
                     refp->v3warn(HIERPARAM, "Parameter values cannot use hierarchical values"
                                             " (IEEE 1800-2023 6.20.2)");
                 }
-            } else if (const AstNodeFTaskRef* const refp = VN_CAST(nodep, NodeFTaskRef)) {
+            } else if (AstNodeFTaskRef* const refp = VN_CAST(nodep, NodeFTaskRef)) {
                 if (refp->dotted() != "") {
                     refp->v3error("Parameter values cannot call hierarchical functions"
                                   " (IEEE 1800-2023 6.20.2)");
+                    // The function may be unlinked (see ParamTop), so widthing must not see it
+                    refp->replaceWith(new AstConst{refp->fileline(), AstConst::Unsized32{}, 1});
+                    VL_DO_DANGLING(pushDeletep(refp), refp);
+                    continue;
                 }
             }
             checkParamNotHierRecurse(nodep->op1p(), childUnderQuery);
@@ -3333,7 +3405,12 @@ class ParamVisitor final : public VNVisitor {
         // Deparameterize iface cells early so types are available for lparams.
         if (isIface && VN_CAST(nodep, Cell) && VN_CAST(nodep, Cell)->paramsp()) {
             AstCell* const cellp = VN_CAST(nodep, Cell);
-            if (!cellParamsReferenceIfacePorts(cellp)) {
+            // A pin through a generate block is only linked once the block is elaborated
+            bool pinsLinked = true;
+            for (AstPin* const pinp : VNList<AstPin>{cellp->pinsp()}) {
+                if (unlinkedGenBlockPinRef(pinp->exprp())) pinsLinked = false;
+            }
+            if (pinsLinked && !cellParamsReferenceIfacePorts(cellp)) {
                 AstNodeModule* const srcModp = cellp->modp();
                 AstNodeModule* const newModp = m_processor.nodeDeparam(
                     cellp, srcModp, m_modp, m_modp->someInstanceName() + m_generateHierName);
@@ -3669,25 +3746,7 @@ class ParamVisitor final : public VNVisitor {
         }
     }
 
-    void visit(AstNodeFTaskRef* nodep) override {
-        if (nodep->containsGenBlock()) {
-            // Needs relink, as may remove pointed-to task/func
-            nodep->taskp(nullptr);
-            return;
-        }
-        iterateChildren(nodep);
-    }
-    void visit(AstEnumItemRef* nodep) override {
-        // Needs relink, as may remove pointed-to item
-        if (nodep->containsGenBlock()) nodep->itemp(nullptr);
-        iterateChildren(nodep);
-    }
     void visit(AstVarXRef* nodep) override {
-        if (nodep->containsGenBlock()) {
-            // Needs relink, as may remove pointed-to var
-            nodep->varp(nullptr);
-            return;
-        }
         // Parameters of an interface array are accessed through its first element
         if (nodep->varp() && nodep->varp()->isParam()) {
             const auto it = m_ifaceInstCells.find(nodep->dotted());
@@ -4058,6 +4117,17 @@ class ParamTop final : VNDeleter {
 public:
     // CONSTRUCTORS
     explicit ParamTop(AstNetlist* netlistp) {
+        // Generate if/case folding deletes the losing alternatives, so unlink every reference
+        // that may point into one before any is deleted. V3LinkDot relinks them after.
+        netlistp->foreach([](AstNodeExpr* nodep) {
+            if (AstVarXRef* const refp = VN_CAST(nodep, VarXRef)) {
+                if (refp->containsGenBlock()) refp->varp(nullptr);
+            } else if (AstNodeFTaskRef* const refp = VN_CAST(nodep, NodeFTaskRef)) {
+                if (refp->containsGenBlock()) refp->taskp(nullptr);
+            } else if (AstEnumItemRef* const refp = VN_CAST(nodep, EnumItemRef)) {
+                if (refp->containsGenBlock()) refp->itemp(nullptr);
+            }
+        });
         // Relies on modules already being in top-down-order
         ParamVisitor paramVisitor{m_state /*ref*/, netlistp};
 

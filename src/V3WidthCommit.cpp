@@ -57,10 +57,12 @@ class WidthCommitVisitor final : public VNVisitor {
     // STATE
     AstNodeFTask* m_ftaskp = nullptr;  // Current function/task
     AstNodeModule* m_modp = nullptr;  // Current module
-    const char* m_contNbap = nullptr;  // In continuous- or non-blocking assignment, or trigger
+    const char* m_contNbap = nullptr;  // In continuous/NBA assignment, trigger, force or release
     bool m_inNba = false;  // In a non-blocking assignment or event trigger
     bool m_contReads = false;  // Check read continuous automatic variables
+    bool m_procCont = false;  // In a force, release or procedural continuous assignment
     bool m_dynsizedelem = false;  // Under an element of a dynamically sized variable, not itself
+    size_t m_lifetimeErrs = 0;  // Count of lifetime errors, to report each select path once
     VMemberMap m_memberMap;  // Member names cached for fast lookup
     bool m_taskRefWarn = true;  // Allow task reference warnings
     bool m_underSel = false;  // Under a MemberRef handle or what a Sel reads, unless m_contReads
@@ -176,6 +178,7 @@ private:
                 varType = "Dynamically-sized";
             if (!varType.empty()) {
                 UINFO(1, "    Related var dtype: " << varDtp);
+                ++m_lifetimeErrs;
                 nodep->v3error(varType << " variable not allowed in " << m_contNbap
                                        << " (IEEE 1800-2023 6.21): " << varp->prettyNameQ());
             }
@@ -187,6 +190,7 @@ private:
         if (m_underSel || !m_contNbap || !m_dynsizedelem) return;
         if (!nodep->isLValue() && !m_contReads) return;
         if (!nodep->dtypep()->skipRefp()->isDynamicallySized()) return;
+        ++m_lifetimeErrs;
         nodep->v3error("Dynamically-sized variable not allowed in "
                        << m_contNbap << " (IEEE 1800-2023 6.21): " << namep->prettyNameQ());
     }
@@ -478,8 +482,10 @@ private:
         {
             VL_RESTORER(m_contNbap);
             VL_RESTORER(m_contReads);
+            VL_RESTORER(m_procCont);
             m_contNbap = "procedural continuous assignment";
             m_contReads = true;
+            m_procCont = true;
             iterateAndNextNull(nodep->lhsp());
             iterateAndNextNull(nodep->rhsp());
         }
@@ -511,6 +517,17 @@ private:
         }
         editDType(nodep);
     }
+    void visit(AstAssignForce* nodep) override {
+        iterateAndNextNull(nodep->rhsp());
+        {
+            VL_RESTORER(m_contNbap);
+            VL_RESTORER(m_procCont);
+            m_contNbap = "force statement";
+            m_procCont = true;
+            iterateAndNextNull(nodep->lhsp());
+        }
+        editDType(nodep);
+    }
     void visit(AstAssignW* nodep) override {
         iterateAndNextNull(nodep->timingControlp());
         iterateAndNextNull(nodep->rhsp());
@@ -521,6 +538,22 @@ private:
             m_contReads = false;
             iterateAndNextNull(nodep->lhsp());
         }
+        editDType(nodep);
+    }
+    void visit(AstRelease* nodep) override {
+        VL_RESTORER(m_contNbap);
+        VL_RESTORER(m_procCont);
+        m_contNbap = "release statement";
+        m_procCont = true;
+        iterateChildren(nodep);
+        editDType(nodep);
+    }
+    void visit(AstDeassign* nodep) override {
+        VL_RESTORER(m_contNbap);
+        VL_RESTORER(m_procCont);
+        m_contNbap = "deassign statement";
+        m_procCont = true;
+        iterateChildren(nodep);
         editDType(nodep);
     }
     void visit(AstFireEvent* nodep) override {
@@ -570,6 +603,12 @@ private:
             classEncapCheck(nodep, nodep->varp(), classrefp->classp());
         }  // else might be struct, etc
         varLifetimeCheck(nodep, nodep->varp());
+        if (m_procCont && nodep->access().isWriteOrRW()
+            && VN_IS(nodep->fromp()->dtypep()->skipRefp(), IfaceRefDType)) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: " << m_contNbap
+                                                         << " through a virtual interface: "
+                                                         << nodep->varp()->prettyNameQ());
+        }
     }
     void visit(AstVar* nodep) override {
         iterateChildren(nodep);
@@ -584,15 +623,19 @@ private:
         // This check could go anywhere after V3Param
         nodep->v3fatalSrc("Presels should have been removed before this point");
     }
-    void visit(AstCMethodHard* nodep) override {
+    void visit(AstAssocSel* nodep) override {
         VL_RESTORER(m_dynsizedelem);
-        if (nodep->method() == VCMethod::ARRAY_AT || nodep->method() == VCMethod::ARRAY_AT_WRITE
-            || nodep->method() == VCMethod::DYN_AT_WRITE_APPEND)
-            m_dynsizedelem = true;
+        m_dynsizedelem = true;
         iterateChildren(nodep);
         editDType(nodep);
     }
-    void visit(AstAssocSel* nodep) override {
+    void visit(AstDynArraySel* nodep) override {
+        VL_RESTORER(m_dynsizedelem);
+        m_dynsizedelem = true;
+        iterateChildren(nodep);
+        editDType(nodep);
+    }
+    void visit(AstQueueSel* nodep) override {
         VL_RESTORER(m_dynsizedelem);
         m_dynsizedelem = true;
         iterateChildren(nodep);
@@ -618,15 +661,21 @@ private:
         iterateChildren(nodep);
         editDType(nodep);
     }
+    // A select path is reported once, at its innermost level with a lifetime error, so for
+    // example a fixed array between two dynamically sized ones does not report both of them
     void visit(AstStructSel* nodep) override {
+        const size_t lifetimeErrs = m_lifetimeErrs;
         iterateChildren(nodep);
         editDType(nodep);
-        selLifetimeCheck(nodep, nodep);
+        if (m_lifetimeErrs == lifetimeErrs) selLifetimeCheck(nodep, nodep);
     }
     void visit(AstArraySel* nodep) override {
-        iterateChildren(nodep);
+        const size_t lifetimeErrs = m_lifetimeErrs;
+        iterateAndNextNull(nodep->fromp());
+        const bool fromReported = m_lifetimeErrs != lifetimeErrs;
+        iterateAndNextNull(nodep->bitp());
         editDType(nodep);
-        selLifetimeCheck(nodep, nodep->baseFromp(/* overMembers: */ false));
+        if (!fromReported) selLifetimeCheck(nodep, nodep->baseFromp(/* overMembers: */ false));
     }
     void visit(AstSel* nodep) override {
         {

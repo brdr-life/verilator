@@ -86,6 +86,9 @@ public:
     AstNodeExpr* m_abortRejectp = nullptr;
     // Liveness terminal (IEEE weak semantics): reject must not fire from this source
     bool m_isUnbounded = false;
+    // Implication antecedent vertex: a dropped throughout guard ends the attempt without
+    // a verdict, as a non-matching antecedent is vacuously true (IEEE 1800-2023 16.12.7)
+    bool m_isAntecedent = false;
     // Temporal sequence AND combiner; IEEE 1800-2023 16.9.5
     bool m_isAndCombiner = false;
     SvaStateVertex* m_andLhsTermp = nullptr;  // LHS sub-NFA terminal vertex
@@ -241,6 +244,22 @@ static AstNodeExpr* sampled(AstNodeExpr* exprp) {
     return new AstSampled{exprp->fileline(), exprp, exprp->dtypep(), true};
 }
 
+// $sampled clone of condp, nullptr if condp is nullptr
+static AstNodeExpr* sampledClone(AstNodeExpr* condp) {
+    return condp ? sampled(condp->cloneTreePure(false)) : nullptr;
+}
+
+// AND of $sampled clones of condps[startIdx..], nullptr if there are none
+static AstNodeExpr* sampledConjunction(FileLine* flp, const std::vector<AstNodeExpr*>& condps,
+                                       size_t startIdx = 0) {
+    AstNodeExpr* resultp = nullptr;
+    for (size_t i = startIdx; i < condps.size(); ++i) {
+        AstNodeExpr* const sp = sampledClone(condps[i]);
+        resultp = resultp ? new AstLogAnd{flp, resultp, sp} : sp;
+    }
+    return resultp;
+}
+
 static const char* assertPassOnQuery(bool vacuous) {
     static constexpr const char* queries[2]
         = {"ASSERT_CTL_PASS_ON_NONVACUOUS", "ASSERT_CTL_PASS_ON_VACUOUS"};
@@ -359,19 +378,10 @@ class SvaNfaBuilder final {
     }
 
     AstNodeExpr* throughoutCond(AstNodeExpr* baseCondp, FileLine* flp) {
-        if (m_temporalGuardStack.empty()) return baseCondp;
         // AND all active temporal guards (supports nesting)
-        // Each must use $sampled values.
-        AstNodeExpr* guardp = nullptr;
-        for (AstNodeExpr* const condp : m_temporalGuardStack) {
-            AstNodeExpr* const clonep = sampled(condp->cloneTreePure(false));
-            if (!guardp) {
-                guardp = clonep;
-            } else {
-                guardp = new AstLogAnd{flp, guardp, clonep};
-            }
-        }
-        if (baseCondp) { guardp = new AstLogAnd{flp, baseCondp, guardp}; }
+        AstNodeExpr* const guardp = sampledConjunction(flp, m_temporalGuardStack);
+        if (!guardp) return baseCondp;
+        if (baseCondp) return new AstLogAnd{flp, baseCondp, guardp};
         return guardp;
     }
 
@@ -526,14 +536,14 @@ class SvaNfaBuilder final {
             = new AstVar{flp, VVarType::MODULETEMP, m_propTempNames.get(exprp), exprp->dtypep()};
         m_modp->addStmtsp(tempVarp);
         AstAssign* const assignp = new AstAssign{flp, new AstVarRef{flp, tempVarp, VAccess::WRITE},
-                                                 sampled(exprp->cloneTreePure(false))};
+                                                 sampledClone(exprp)};
         m_modp->addStmtsp(newAssertAlways(flp, VAlwaysKwd::ALWAYS_COMB, nullptr, assignp));
         return tempVarp;
     }
 
     static AstNodeExpr* sampledRefOrClone(AstVar* hoistVarp, AstNodeExpr* exprp, FileLine* flp) {
         if (hoistVarp) return new AstVarRef{flp, hoistVarp, VAccess::READ};
-        return sampled(exprp->cloneTreePure(false));
+        return sampledClone(exprp);
     }
 
     // Create vertex and inherit temporal guards from the current scope.
@@ -673,10 +683,8 @@ class SvaNfaBuilder final {
         std::vector<SvaStateVertex*> sources = result.midSources;
         sources.push_back(result.termVertexp);
         for (SvaStateVertex* const srcp : sources) {
-            AstNodeExpr* const condp
-                = result.finalCondp ? sampled(result.finalCondp->cloneTreePure(false)) : nullptr;
             SvaStateVertex* const successNowp = scopedCreateVertex();
-            guardedLink(srcp, successNowp, condp, flp);
+            guardedLink(srcp, successNowp, sampledClone(result.finalCondp), flp);
             // Retain a success through the latest deadline it can satisfy.
             SvaStateVertex* const historyp
                 = addDelayChain(successNowp, info.range + 1U, flp, false);
@@ -708,8 +716,8 @@ class SvaNfaBuilder final {
             if (!pre.valid()) return BuildResult::fail(pre.errorEmitted);  // LCOV_EXCL_LINE
             if (pre.finalCondp) {
                 SvaStateVertex* const condVtxp = scopedCreateVertex();
-                SvaTransEdge* const edgep = guardedLink(
-                    pre.termVertexp, condVtxp, sampled(pre.finalCondp->cloneTreePure(false)), flp);
+                SvaTransEdge* const edgep
+                    = guardedLink(pre.termVertexp, condVtxp, sampledClone(pre.finalCondp), flp);
                 if (isTopLevelStep && !pre.termVertexp->m_isUnbounded && !m_inUnboundedScope) {
                     // Do not mark liveness sources: first boolean check is deferred.
                     edgep->m_rejectOnFail = true;
@@ -880,8 +888,7 @@ class SvaNfaBuilder final {
             guardedEdge(livep, livep, flp);  // stay active every subsequent cycle
             SvaStateVertex* const sinkp = m_graph.createStateVertex();
             sinkp->m_isRejectSink = true;
-            SvaTransEdge* const rejEdgep
-                = guardedLink(livep, sinkp, sampled(propp->cloneTreePure(false)), flp);
+            SvaTransEdge* const rejEdgep = guardedLink(livep, sinkp, sampledClone(propp), flp);
             if (isTopLevelStep) rejEdgep->m_rejectOnFail = true;
             return {livep, nullptr, {}};
         }
@@ -898,8 +905,7 @@ class SvaNfaBuilder final {
         // for the remaining ticks instead of creating one state per cycle.
         SvaStateVertex* currentp = addDelayChain(entryVtxp, lo, flp);
         SvaStateVertex* const checkp = scopedCreateVertex();
-        SvaTransEdge* const linkp
-            = guardedLink(currentp, checkp, sampled(propp->cloneTreePure(false)), flp);
+        SvaTransEdge* const linkp = guardedLink(currentp, checkp, sampledClone(propp), flp);
         if (isTopLevelStep) linkp->m_rejectOnFail = true;
         currentp = checkp;
         m_temporalGuardStack.push_back(propp);
@@ -982,6 +988,9 @@ class SvaNfaBuilder final {
     // Build merge vertex for SOr / LogOr: both branches feed into one vertex.
     BuildResult buildOrMerge(AstNodeExpr* lhsp, AstNodeExpr* rhsp, SvaStateVertex* entryVtxp,
                              FileLine* flp, bool wantBoolLeaf) {
+        // A disjunction operand of a body disjunction is a body leaf too, e.g. x || y || z
+        VL_RESTORER(m_wantBoolLeaf);
+        m_wantBoolLeaf = wantBoolLeaf;
         const BuildResult lhs = buildExpr(lhsp, entryVtxp);
         const BuildResult rhs = buildExpr(rhsp, entryVtxp);
         if (!lhs.valid() || !rhs.valid()) {  // LCOV_EXCL_START -- sub-build fail bail
@@ -1019,23 +1028,13 @@ class SvaNfaBuilder final {
         if (booleanOnly) {
             UASSERT_OBJ(lhs.finalCondp && rhs.finalCondp, lhsp,
                         "Single-cycle SOr operands must have finalCondp");
-            guardedLink(entryVtxp, mergeVtxp,
-                        new AstLogOr{flp, sampled(lhs.finalCondp->cloneTreePure(false)),
-                                     sampled(rhs.finalCondp->cloneTreePure(false))},
-                        flp);
+            guardedLink(
+                entryVtxp, mergeVtxp,
+                new AstLogOr{flp, sampledClone(lhs.finalCondp), sampledClone(rhs.finalCondp)},
+                flp);
         } else {
-            if (lhs.finalCondp) {
-                guardedLink(lhs.termVertexp, mergeVtxp,
-                            sampled(lhs.finalCondp->cloneTreePure(false)), flp);
-            } else {
-                guardedLink(lhs.termVertexp, mergeVtxp, flp);
-            }
-            if (rhs.finalCondp) {
-                guardedLink(rhs.termVertexp, mergeVtxp,
-                            sampled(rhs.finalCondp->cloneTreePure(false)), flp);
-            } else {
-                guardedLink(rhs.termVertexp, mergeVtxp, flp);
-            }
+            guardedLink(lhs.termVertexp, mergeVtxp, sampledClone(lhs.finalCondp), flp);
+            guardedLink(rhs.termVertexp, mergeVtxp, sampledClone(rhs.finalCondp), flp);
         }
         freeUnlinkedCondp(lhs.finalCondp);
         freeUnlinkedCondp(rhs.finalCondp);
@@ -1107,13 +1106,13 @@ class SvaNfaBuilder final {
                 SvaStateVertex* const sinkVtxp = m_graph.createStateVertex();
                 sinkVtxp->m_isRejectSink = true;
                 if (lhs.finalCondp && lhsMultiCycle && !lhs.termVertexp->m_isUnbounded) {
-                    SvaTransEdge* const ep = m_graph.addLink(
-                        lhs.termVertexp, sinkVtxp, sampled(lhs.finalCondp->cloneTreePure(false)));
+                    SvaTransEdge* const ep
+                        = m_graph.addLink(lhs.termVertexp, sinkVtxp, sampledClone(lhs.finalCondp));
                     ep->m_rejectOnFail = true;
                 }
                 if (rhs.finalCondp && rhsMultiCycle && !rhs.termVertexp->m_isUnbounded) {
-                    SvaTransEdge* const ep = m_graph.addLink(
-                        rhs.termVertexp, sinkVtxp, sampled(rhs.finalCondp->cloneTreePure(false)));
+                    SvaTransEdge* const ep
+                        = m_graph.addLink(rhs.termVertexp, sinkVtxp, sampledClone(rhs.finalCondp));
                     ep->m_rejectOnFail = true;
                 }
             }
@@ -1576,17 +1575,12 @@ class SvaNfaBuilder final {
             abortSources.push_back(sp);
         }
 
-        auto sampledAbortFire = [&]() -> AstNodeExpr* {
-            AstNodeExpr* const exprp = abortFireExpr(condp, flp);
-            return sampled(exprp);
-        };
-
         if (kind.isAccept()) {
             // Match-only sink fed by $sampled(abort-fire) from every live source;
             // registered as midSource so it never contributes a reject.
             SvaStateVertex* const acceptSinkp = scopedCreateVertex();
             for (SvaStateVertex* const srcp : abortSources)
-                guardedLink(srcp, acceptSinkp, sampledAbortFire(), flp);
+                guardedLink(srcp, acceptSinkp, sampled(abortFireExpr(condp, flp)), flp);
             std::vector<SvaStateVertex*> midSources = bodyResult.midSources;
             midSources.push_back(acceptSinkp);
             AstNodeExpr* finalCondp = bodyResult.finalCondp;
@@ -1598,7 +1592,7 @@ class SvaNfaBuilder final {
         }
 
         // rejectOnFail treats m_condp as the success condition and fires on
-        // !condp, so the edge carries !sampledAbortFire().
+        // !condp, so the edge carries !$sampled(abort-fire).
         SvaStateVertex* const rejectSinkp = m_graph.createStateVertex();
         rejectSinkp->m_isRejectSink = true;
         for (SvaStateVertex* const srcp : abortSources)
@@ -1720,8 +1714,17 @@ public:
     BuildResult buildImplicationEdges(AstNodeExpr* antExprp, AstNodeExpr* bodyExprp,
                                       SvaStateVertex* entryVtxp, bool isOverlapped,
                                       bool isFollowedBy, AstNode* errorNodep, FileLine* flp) {
+        // Vertices are appended, so those after the current tail belong to the antecedent
+        V3GraphVertex::List& vertices = m_graph.m_graph.vertices();
+        const V3GraphVertex* const lastPrep = vertices.backp();
+        // entryVtxp can be shared with other operands, so is not marked; instead the
+        // guards the antecedent adds to it are removed again below
+        std::vector<AstNodeExpr*>& entryConds = entryVtxp->m_throughoutConds;
+        const size_t entryCondsNum = entryConds.size();
         const BuildResult antResult = buildExpr(antExprp, entryVtxp);
         if (!antResult.valid()) return antResult;
+        for (auto it = vertices.rbegin(); &*it != lastPrep; ++it)
+            static_cast<SvaStateVertex*>(&*it)->m_isAntecedent = true;
 
         // Followed-by requires pure-boolean antecedent for non-vacuous-fail at
         // the attempt-start cycle. IEEE 1800-2023 16.12.9 permits a multi-cycle
@@ -1738,28 +1741,32 @@ public:
         // Use raw createStateVertex() so trigVtxp starts without liveness --
         // reaching the antecedent terminal is a definitive event.
         SvaStateVertex* const trigVtxp = m_graph.createStateVertex();
-        if (antResult.finalCondp) {
-            m_graph.addLink(antResult.termVertexp, trigVtxp,
-                            sampled(antResult.finalCondp->cloneTreePure(false)));
-            // Followed-by non-vacuous fail: rejectOnFail fires when the attempt
-            // is live (termVtx reachable) and sampled(antecedent) is false.
-            if (isFollowedBy) {
-                SvaStateVertex* const sinkVtxp = m_graph.createStateVertex();
-                sinkVtxp->m_isRejectSink = true;
-                SvaTransEdge* const ep
-                    = m_graph.addLink(antResult.termVertexp, sinkVtxp,
-                                      sampled(antResult.finalCondp->cloneTreePure(false)));
-                ep->m_rejectOnFail = true;
-            }
-            // finalCondp is cloned into the Sampled nodes; if the original is
-            // not parented anywhere in the AST anymore it must be freed here
-            // or ASan flags it as a leak (e.g. t_sequence_bool_ops).
-            if (!antResult.finalCondp->backp()) {
-                VL_DO_DANGLING(antResult.finalCondp->deleteTree(), antResult.finalCondp);
-            }
-        } else {
-            m_graph.addLink(antResult.termVertexp, trigVtxp);
+        AstNodeExpr* antMatchp = sampledClone(antResult.finalCondp);
+        // finalCondp is cloned into the Sampled nodes; if the original is
+        // not parented anywhere in the AST anymore it must be freed here
+        // or ASan flags it as a leak (e.g. t_sequence_bool_ops).
+        freeUnlinkedCondp(antResult.finalCondp);
+        // Antecedent vertices do not reject on a dropped throughout guard, so a guard
+        // dropped on the last tick must instead prevent the match
+        if (AstNodeExpr* const guardp
+            = sampledConjunction(flp, antResult.termVertexp->m_throughoutConds,
+                                 antResult.termVertexp == entryVtxp ? entryCondsNum : 0)) {
+            antMatchp = antMatchp ? new AstLogAnd{flp, antMatchp, guardp} : guardp;
         }
+        for (size_t i = entryCondsNum; i < entryConds.size(); ++i) {
+            VL_DO_DANGLING(entryConds[i]->deleteTree(), entryConds[i]);
+        }
+        entryConds.resize(entryCondsNum);
+        // Followed-by non-vacuous fail: rejectOnFail fires when the attempt
+        // is live (termVtx reachable) and sampled(antecedent) is false.
+        if (isFollowedBy) {
+            SvaStateVertex* const sinkVtxp = m_graph.createStateVertex();
+            sinkVtxp->m_isRejectSink = true;
+            m_graph.addLink(antResult.termVertexp, sinkVtxp, antMatchp->cloneTreePure(false))
+                ->m_rejectOnFail
+                = true;
+        }
+        m_graph.addLink(antResult.termVertexp, trigVtxp, antMatchp);
         resetScope();
 
         SvaStateVertex* bodyEntryp = trigVtxp;
@@ -1797,6 +1804,7 @@ class SvaNfaLowering final {
     AstNodeDType* const m_u32DTypep;  // Shared unsigned counter dtype
     V3UniqueNames m_names{"__Vnfa"};  // Unique names for generated variables
     size_t m_statDelayRingEdgeVisits = 0;  // Delay-ring incoming edges visited
+    size_t m_statLinkEdgeVisits = 0;  // Incoming edges visited while resolving Links
 
     // Per-lowering shared context (passed to phase sub-functions)
     // Per-vertex lowering state is stored in SvaVertexData and accessed via
@@ -1816,7 +1824,7 @@ class SvaNfaLowering final {
     static AstNodeExpr* buildMatchNow(FileLine* flp, AstNodeExpr* stateExprp, AstNodeExpr* condp) {
         AstNodeExpr* const statep = stateExprp->cloneTreePure(false);
         if (!condp) return statep;
-        return new AstLogAnd{flp, statep, sampled(condp->cloneTreePure(false))};
+        return new AstLogAnd{flp, statep, sampledClone(condp)};
     }
     static AstNodeExpr* andCond(FileLine* flp, AstNodeExpr* exprp, AstNodeExpr* condp) {
         if (!condp) return exprp;
@@ -1968,6 +1976,17 @@ class SvaNfaLowering final {
             clearp));
     }
 
+    // Boolean edge contribution to a state register or packed ring: src && cond && !disable
+    static AstNodeExpr* gatedEdgeSigp(LowerCtx& c, const SvaTransEdge& tedger) {
+        const SvaStateVertex* const fromVtxp = tedger.fromVtxp();
+        UASSERT_OBJ(fromVtxp->datap()->stateSigp, fromVtxp, "Edge source missing stateSig");
+        AstNodeExpr* const srcSigp
+            = andCond(c.flp, fromVtxp->datap()->stateSigp->cloneTreePure(false), tedger.m_condp);
+        if (!c.disableExprp) return srcSigp;
+        return new AstLogAnd{c.flp, srcSigp,
+                             new AstLogNot{c.flp, c.disableExprp->cloneTreePure(false)}};
+    }
+
     // Phase 2/2b/2c: Emit NBA register updates and in-place delay-ring writes.
     // Phase 2: State register NBA always block. Each clocked-edge target
     // latches the OR of its incoming contributions.
@@ -1983,19 +2002,7 @@ class SvaNfaLowering final {
             for (const V3GraphEdge& edger : vtxp->inEdges()) {
                 const SvaTransEdge& tedger = static_cast<const SvaTransEdge&>(edger);
                 if (!tedger.m_consumesCycle) continue;
-                const SvaStateVertex* const fromVtxp = tedger.fromVtxp();
-                UASSERT_OBJ(fromVtxp->datap()->stateSigp, fromVtxp,
-                            "Clocked-edge source missing stateSig");
-
-                AstNodeExpr* srcSigp = fromVtxp->datap()->stateSigp->cloneTreePure(false);
-                srcSigp = andCond(c.flp, srcSigp, tedger.m_condp);
-
-                if (c.disableExprp) {
-                    AstNodeExpr* const notDisp
-                        = new AstLogNot{c.flp, c.disableExprp->cloneTreePure(false)};
-                    srcSigp = new AstLogAnd{c.flp, srcSigp, notDisp};
-                }
-                nextStatep = orExprs(c.flp, nextStatep, srcSigp);
+                nextStatep = orExprs(c.flp, nextStatep, gatedEdgeSigp(c, tedger));
             }
 
             UASSERT_OBJ(nextStatep, vtxp,
@@ -2017,7 +2024,7 @@ class SvaNfaLowering final {
     }
 
     // Phase 2b: In-place ring storage and registered ring metadata.
-    void emitDelayRingUpdates(LowerCtx& c, const bool countMatches) {
+    void emitDelayRingUpdates(LowerCtx& c) {
         const bool asyncDisable = isAsyncDisable(c.disableExprp);
         for (V3GraphVertex& vtxr : c.graph.m_graph.vertices()) {
             SvaStateVertex* const vtxp = static_cast<SvaStateVertex*>(&vtxr);
@@ -2026,7 +2033,9 @@ class SvaNfaLowering final {
             AstVar* const liveCountVarp = vtxp->datap()->delayRingLiveCountVarp;
             AstVar* const wrappedp = vtxp->datap()->delayRingWrappedVarp;
             const uint32_t size = static_cast<uint32_t>(vtxp->m_delayRingSize);
+            const bool storesCounts = vtxp->datap()->delayRingCounts;
 
+            // Packed rings store whether any thread arrives, count rings store how many.
             AstNodeExpr* incomingp = nullptr;
             AstNodeExpr* incomingOverflowp = nullptr;
             for (const V3GraphEdge& edger : vtxp->inEdges()) {
@@ -2034,60 +2043,44 @@ class SvaNfaLowering final {
                 const SvaTransEdge& tedger = static_cast<const SvaTransEdge&>(edger);
                 UASSERT_OBJ(tedger.m_consumesCycle == vtxp->m_isFixedDelayRing, vtxp,
                             "Delay-ring incoming edge kind mismatch");
+                if (!storesCounts) {
+                    incomingp = orExprs(c.flp, incomingp, gatedEdgeSigp(c, tedger));
+                    continue;
+                }
                 const SvaStateVertex* const fromVtxp = tedger.fromVtxp();
-                UASSERT_OBJ(fromVtxp->datap()->stateSigp, fromVtxp,
-                            "Delay-ring incoming source missing stateSig");
-                UASSERT_OBJ(!countMatches || fromVtxp->datap()->stateCountSigp, fromVtxp,
+                UASSERT_OBJ(fromVtxp->datap()->stateCountSigp, fromVtxp,
                             "Delay-ring incoming source missing stateCountSig");
                 // IEEE 1800-2023 16.14.1/16.14.3: assertion alternatives belong to one
                 // evaluation; only cover sequence counts each end-of-match.
-                AstNodeExpr* contribp
-                    = countMatches
-                          ? fromVtxp->datap()->stateCountSigp->cloneTreePure(false)
-                          : new AstExtend{c.flp,
-                                          fromVtxp->datap()->stateSigp->cloneTreePure(false),
-                                          m_u32DTypep->width()};
+                AstNodeExpr* contribp = fromVtxp->datap()->stateCountSigp->cloneTreePure(false);
                 AstNodeExpr* contribOverflowp
-                    = countMatches && fromVtxp->datap()->stateCountOverflowSigp
+                    = fromVtxp->datap()->stateCountOverflowSigp
                           ? fromVtxp->datap()->stateCountOverflowSigp->cloneTreePure(false)
                           : nullptr;
                 if (tedger.m_condp) {
-                    AstNodeExpr* const enablep = tedger.m_condp->cloneTreePure(false);
-                    contribp = countMatches
-                                   ? gateCheckedCountp(c.flp, contribp, contribOverflowp, enablep)
-                                   : addCountp(c.flp, nullptr, contribp, enablep);
+                    contribp = gateCheckedCountp(c.flp, contribp, contribOverflowp,
+                                                 tedger.m_condp->cloneTreePure(false));
                 }
                 if (c.disableExprp) {
-                    AstNodeExpr* const notDisp
-                        = new AstLogNot{c.flp, c.disableExprp->cloneTreePure(false)};
-                    contribp = countMatches
-                                   ? gateCheckedCountp(c.flp, contribp, contribOverflowp, notDisp)
-                                   : addCountp(c.flp, nullptr, contribp, notDisp);
+                    contribp = gateCheckedCountp(
+                        c.flp, contribp, contribOverflowp,
+                        new AstLogNot{c.flp, c.disableExprp->cloneTreePure(false)});
                 }
-                incomingp = countMatches ? addCheckedCountp(c.flp, incomingp, contribp,
-                                                            incomingOverflowp, contribOverflowp)
-                                         : addCountp(c.flp, incomingp, contribp);
+                incomingp = addCheckedCountp(c.flp, incomingp, contribp, incomingOverflowp,
+                                             contribOverflowp);
             }
             UASSERT_OBJ(incomingp, vtxp, "Delay ring has no incoming edge");
-            const bool storesCounts = vtxp->datap()->delayRingCounts;
             AstNodeExpr* const incomingCountp
-                = storesCounts
-                      ? incomingp->cloneTreePure(false)
-                      : new AstExtend{c.flp,
-                                      new AstNeq{c.flp, incomingp->cloneTreePure(false),
-                                                 newTypedConstp(c.flp, incomingp->dtypep(), 0)},
-                                      m_u32DTypep->width()};
-            AstNodeExpr* const storedIncomingp
-                = storesCounts ? incomingp
-                               : new AstNeq{c.flp, incomingp,
-                                            newTypedConstp(c.flp, incomingp->dtypep(), 0)};
+                = storesCounts ? incomingp->cloneTreePure(false)
+                               : new AstExtend{c.flp, incomingp->cloneTreePure(false),
+                                               m_u32DTypep->width()};
             // Only this block accesses the storage. Other processes read the cached head, so
             // the ring can be updated in place without an NBA shadow copy.
             AstAssign* const writeIncomingp = new AstAssign{
                 c.flp,
                 delayRingSlot(c.flp, vtxp, new AstVarRef{c.flp, idxp, VAccess::READ},
                               VAccess::WRITE),
-                storedIncomingp};
+                incomingp};
             AstNodeStmt* updateBodyp = writeIncomingp;
             // live_count <= live_count - outgoing_count + incoming_count;
             AstNodeExpr* const outgoingp = delayRingOutputCount(c.flp, vtxp);
@@ -2126,29 +2119,21 @@ class SvaNfaLowering final {
                 c.flp, new AstVarRef{c.flp, idxp, VAccess::WRITE},
                 nextRingIndex(c.flp, new AstVarRef{c.flp, idxp, VAccess::READ}, size)});
             if (vtxp->m_delayRingAdvanceCondp) {
-                updateBodyp = new AstIf{
-                    c.flp, sampled(vtxp->m_delayRingAdvanceCondp->cloneTreePure(false)),
-                    updateBodyp};
+                updateBodyp
+                    = new AstIf{c.flp, sampledClone(vtxp->m_delayRingAdvanceCondp), updateBodyp};
             }
 
             AstNodeExpr* clearCondp = killActive(c);
             if (vtxp->m_delayRingClearCondp) {
-                clearCondp = orExprs(c.flp, clearCondp,
-                                     sampled(vtxp->m_delayRingClearCondp->cloneTreePure(false)));
+                clearCondp = orExprs(c.flp, clearCondp, sampledClone(vtxp->m_delayRingClearCondp));
             }
             if (vtxp->m_abortClearp) {
-                clearCondp = orExprs(c.flp, clearCondp,
-                                     sampled(vtxp->m_abortClearp->cloneTreePure(false)));
+                clearCondp = orExprs(c.flp, clearCondp, sampledClone(vtxp->m_abortClearp));
             }
             if (c.disableExprp) {
                 clearCondp = orExprs(c.flp, clearCondp, c.disableExprp->cloneTreePure(false));
             }
-            AstNodeExpr* guardp = nullptr;
-            for (AstNodeExpr* const cp : vtxp->m_throughoutConds) {
-                AstNodeExpr* const sampledp = sampled(cp->cloneTreePure(false));
-                guardp = guardp ? static_cast<AstNodeExpr*>(new AstLogAnd{c.flp, guardp, sampledp})
-                                : sampledp;
-            }
+            AstNodeExpr* const guardp = sampledConjunction(c.flp, vtxp->m_throughoutConds);
             if (guardp) clearCondp = orExprs(c.flp, clearCondp, new AstLogNot{c.flp, guardp});
             // Logically clear the ring without touching its wide storage.
             AstAssignDly* const clearCountp
@@ -2179,12 +2164,6 @@ class SvaNfaLowering final {
                         "AndCombiner vertex missing LHS/RHS terminal");
             const SvaStateVertex* const lhsTermp = avp->m_andLhsTermp;
             const SvaStateVertex* const rhsTermp = avp->m_andRhsTermp;
-            // resolveLinks' 2*N+2 fixed-point pass is guaranteed to populate
-            // stateSigp on every AndCombiner and its LHS/RHS terminals.
-            UASSERT_OBJ(lhsTermp->datap()->stateSigp && rhsTermp->datap()->stateSigp
-                            && avp->datap()->stateSigp,
-                        avp, "AndCombiner stateSigp chain unresolved after resolveLinks");
-
             AstAssignDly* const clearLp = new AstAssignDly{
                 c.flp, new AstVarRef{c.flp, avp->datap()->doneLVarp, VAccess::WRITE},
                 new AstConst{c.flp, AstConst::BitFalse{}}};
@@ -2305,8 +2284,8 @@ class SvaNfaLowering final {
     void computeThroughoutReject(LowerCtx& c, SignalSet& sigs, const bool needThreadFailCount) {
         for (const V3GraphVertex& vtxr : c.graph.m_graph.vertices()) {
             const SvaStateVertex* const vtxp = static_cast<const SvaStateVertex*>(&vtxr);
-            const auto& conds = vtxp->m_throughoutConds;
-            if (conds.empty() && !vtxp->m_abortRejectp) continue;
+            const bool guardRejects = !vtxp->m_throughoutConds.empty() && !vtxp->m_isAntecedent;
+            if (!guardRejects && !vtxp->m_abortRejectp) continue;
             if (vtxp->m_isAndCombiner) continue;
             AstNodeExpr* stateExprp = nullptr;
             if (vtxp->datap()->stateVarp) {
@@ -2319,14 +2298,11 @@ class SvaNfaLowering final {
                             "Throughout-conds vertex missing state representation");
                 stateExprp = vtxp->datap()->stateSigp->cloneTreePure(false);
             }
-            AstNodeExpr* guardp = nullptr;
-            for (AstNodeExpr* const cp : conds) {
-                AstNodeExpr* const sp = sampled(cp->cloneTreePure(false));
-                guardp = guardp ? static_cast<AstNodeExpr*>(new AstLogAnd{c.flp, guardp, sp}) : sp;
-            }
+            AstNodeExpr* guardp
+                = guardRejects ? sampledConjunction(c.flp, vtxp->m_throughoutConds) : nullptr;
             if (vtxp->m_abortRejectp) {
                 AstNodeExpr* const notAbortp
-                    = new AstLogNot{c.flp, sampled(vtxp->m_abortRejectp->cloneTreePure(false))};
+                    = new AstLogNot{c.flp, sampledClone(vtxp->m_abortRejectp)};
                 guardp = guardp
                              ? static_cast<AstNodeExpr*>(new AstLogAnd{c.flp, guardp, notAbortp})
                              : notAbortp;
@@ -2336,11 +2312,11 @@ class SvaNfaLowering final {
                 // Any abort clears the ring. Accept aborts suppress a simultaneous guard failure;
                 // reject aborts are restored below so they still force rejection.
                 AstNodeExpr* const notAbortClearp
-                    = new AstLogNot{c.flp, sampled(vtxp->m_abortClearp->cloneTreePure(false))};
+                    = new AstLogNot{c.flp, sampledClone(vtxp->m_abortClearp)};
                 rejectCondp = new AstLogAnd{c.flp, rejectCondp, notAbortClearp};
                 if (vtxp->m_abortRejectp) {
-                    rejectCondp = new AstLogOr{
-                        c.flp, rejectCondp, sampled(vtxp->m_abortRejectp->cloneTreePure(false))};
+                    rejectCondp
+                        = new AstLogOr{c.flp, rejectCondp, sampledClone(vtxp->m_abortRejectp)};
                 }
             }
             if (needThreadFailCount) {
@@ -2351,9 +2327,9 @@ class SvaNfaLowering final {
                 if (vtxp->m_abortRejectp && vtxp->m_delayRingAdvanceCondp) {
                     // An advancing ring thread also occupies its same-tick match vertex in the
                     // unrolled NFA, so abort rejection must replay both fail actions.
-                    AstNodeExpr* const abortAndAdvancep = new AstLogAnd{
-                        c.flp, sampled(vtxp->m_abortRejectp->cloneTreePure(false)),
-                        sampled(vtxp->m_delayRingAdvanceCondp->cloneTreePure(false))};
+                    AstNodeExpr* const abortAndAdvancep
+                        = new AstLogAnd{c.flp, sampledClone(vtxp->m_abortRejectp),
+                                        sampledClone(vtxp->m_delayRingAdvanceCondp)};
                     AstNodeExpr* const matchContributionp = newThroughoutThreadFailCountp(
                         c, vtxp->datap()->delayRingLiveCountVarp, stateExprp, abortAndAdvancep);
                     sigs.threadFailCountp
@@ -2411,9 +2387,8 @@ class SvaNfaLowering final {
         }
         if (sigs.matchCountp) {
             if (c.matchCondp) {
-                sigs.matchCountp
-                    = gateCheckedCountp(c.flp, sigs.matchCountp, sigs.matchCountOverflowp,
-                                        sampled(c.matchCondp->cloneTreePure(false)));
+                sigs.matchCountp = gateCheckedCountp(
+                    c.flp, sigs.matchCountp, sigs.matchCountOverflowp, sampledClone(c.matchCondp));
             }
             sigs.matchCountp = gateCheckedCountp(c.flp, sigs.matchCountp, sigs.matchCountOverflowp,
                                                  notKillActive(c));
@@ -2472,7 +2447,83 @@ class SvaNfaLowering final {
         return sigs;
     }
 
-    // Phase 1: Resolve combinational Links via fixed-point propagation.
+    // Progress of resolveLinkState on one vertex
+    enum class LinkVisit : uint8_t { UNVISITED, IN_PROGRESS, RESOLVED };
+
+    // Build the state signal of a link-only or SAnd combiner vertex once, after every
+    // vertex it reads. Start, register and delay-ring vertices are seeded beforehand, and
+    // match and reject sinks get no state signal here, so the recursion stops at them.
+    void resolveLinkState(LowerCtx& c, SvaStateVertex* const vtxp, std::vector<LinkVisit>& visits,
+                          const bool countMatches) {
+        LinkVisit& visit = visits[vtxp->color()];
+        if (visit == LinkVisit::RESOLVED) return;
+        UASSERT_OBJ(visit == LinkVisit::UNVISITED, vtxp,
+                    "NFA loop through Links without a register or delay ring");
+        visit = LinkVisit::IN_PROGRESS;
+        if (vtxp->m_isAndCombiner) {
+            SvaStateVertex* const lhsTermp = vtxp->m_andLhsTermp;
+            SvaStateVertex* const rhsTermp = vtxp->m_andRhsTermp;
+            // AndCombiner vertices always have both terminal pointers set.
+            UASSERT_OBJ(lhsTermp && rhsTermp, vtxp, "AndCombiner vertex missing LHS/RHS terminal");
+            resolveLinkState(c, lhsTermp, visits, countMatches);
+            resolveLinkState(c, rhsTermp, visits, countMatches);
+            UASSERT_OBJ(lhsTermp->datap()->stateSigp && rhsTermp->datap()->stateSigp, vtxp,
+                        "AndCombiner operand terminal has no state signal");
+            AstNodeExpr* const matchLp
+                = buildMatchNow(c.flp, lhsTermp->datap()->stateSigp, vtxp->m_andLhsCondp);
+            AstNodeExpr* const matchRp
+                = buildMatchNow(c.flp, rhsTermp->datap()->stateSigp, vtxp->m_andRhsCondp);
+            AstNodeExpr* const doneLOrp = new AstLogOr{
+                c.flp, new AstVarRef{c.flp, vtxp->datap()->doneLVarp, VAccess::READ}, matchLp};
+            AstNodeExpr* const doneROrp = new AstLogOr{
+                c.flp, new AstVarRef{c.flp, vtxp->datap()->doneRVarp, VAccess::READ}, matchRp};
+            // Both operands matched since the attempt started. The done latches are cleared
+            // once this holds, so they are never both set and one operand matches now.
+            vtxp->datap()->stateSigp = new AstLogAnd{c.flp, doneLOrp, doneROrp};
+            vtxp->datap()->stateCountSigp = new AstExtend{
+                c.flp, vtxp->datap()->stateSigp->cloneTreePure(false), m_u32DTypep->width()};
+        } else if (vtxp != c.graph.m_startVertexp && !vtxp->datap()->stateVarp
+                   && !vtxp->datap()->delayRingVarp && !vtxp->m_isMatch && !vtxp->m_isRejectSink) {
+            // OR of the active sources of the incoming Links, each gated by its Link
+            // condition, together with the summed thread count
+            AstNodeExpr* nextStatep = nullptr;
+            AstNodeExpr* nextStateCountp = nullptr;
+            AstNodeExpr* nextStateCountOverflowp = nullptr;
+            for (const V3GraphEdge& er : vtxp->inEdges()) {
+                ++m_statLinkEdgeVisits;
+                const SvaTransEdge& te = static_cast<const SvaTransEdge&>(er);
+                SvaStateVertex* const fromVtxp = te.fromVtxp();
+                resolveLinkState(c, fromVtxp, visits, countMatches);
+                UASSERT_OBJ(fromVtxp->datap()->stateSigp && fromVtxp->datap()->stateCountSigp,
+                            fromVtxp, "Link source missing state signal");
+                AstNodeExpr* const contributionp = andCond(
+                    c.flp, fromVtxp->datap()->stateSigp->cloneTreePure(false), te.m_condp);
+                nextStatep = orExprs(c.flp, nextStatep, contributionp);
+                AstNodeExpr* countContributionp
+                    = fromVtxp->datap()->stateCountSigp->cloneTreePure(false);
+                AstNodeExpr* countContributionOverflowp
+                    = countMatches && fromVtxp->datap()->stateCountOverflowSigp
+                          ? fromVtxp->datap()->stateCountOverflowSigp->cloneTreePure(false)
+                          : nullptr;
+                if (te.m_condp) {
+                    AstNodeExpr* const enablep = te.m_condp->cloneTreePure(false);
+                    countContributionp = gateCheckedCountp(c.flp, countContributionp,
+                                                           countContributionOverflowp, enablep);
+                }
+                nextStateCountp
+                    = countMatches
+                          ? addCheckedCountp(c.flp, nextStateCountp, countContributionp,
+                                             nextStateCountOverflowp, countContributionOverflowp)
+                          : addCountp(c.flp, nextStateCountp, countContributionp);
+            }
+            vtxp->datap()->stateSigp = nextStatep;
+            vtxp->datap()->stateCountSigp = nextStateCountp;
+            vtxp->datap()->stateCountOverflowSigp = nextStateCountOverflowp;
+        }
+        visit = LinkVisit::RESOLVED;
+    }
+
+    // Phase 1: Resolve combinational Links in dependency order.
     void resolveLinks(LowerCtx& c, AstNodeExpr* triggerExprp, const bool countMatches) {
         // datap() was freshly allocated in lower() -- all state signals start null.
         c.graph.m_startVertexp->datap()->stateSigp = triggerExprp->cloneTreePure(false);
@@ -2501,101 +2552,10 @@ class SvaNfaLowering final {
                 }
             }
         }
-        // Fixed-point propagation along zero-delay (Link) edges. Rebuild each
-        // derived signal from its incoming edges on every pass; appending the same
-        // contributions repeatedly makes merge expressions grow exponentially.
-        const size_t passes = 2 * c.graph.m_graph.vertices().size() + 2;
-        for (size_t pass = 0; pass < passes; ++pass) {
-            // Rebuild SAnd combiners once both sub-NFA terminals are available.
-            for (V3GraphVertex& vtxr : c.graph.m_graph.vertices()) {
-                SvaStateVertex* const vtxp = static_cast<SvaStateVertex*>(&vtxr);
-                if (!vtxp->m_isAndCombiner) continue;
-                // AndCombiner vertices always have both terminal pointers set.
-                UASSERT_OBJ(vtxp->m_andLhsTermp && vtxp->m_andRhsTermp, vtxp,
-                            "AndCombiner vertex missing LHS/RHS terminal");
-                const SvaStateVertex* const lhsTermp = vtxp->m_andLhsTermp;
-                const SvaStateVertex* const rhsTermp = vtxp->m_andRhsTermp;
-                if (!lhsTermp->datap()->stateSigp || !rhsTermp->datap()->stateSigp) continue;
-                AstNodeExpr* const matchLp
-                    = buildMatchNow(c.flp, lhsTermp->datap()->stateSigp, vtxp->m_andLhsCondp);
-                AstNodeExpr* const matchRp
-                    = buildMatchNow(c.flp, rhsTermp->datap()->stateSigp, vtxp->m_andRhsCondp);
-                AstNodeExpr* const doneLOrp = new AstLogOr{
-                    c.flp, new AstVarRef{c.flp, vtxp->datap()->doneLVarp, VAccess::READ}, matchLp};
-                AstNodeExpr* const doneROrp = new AstLogOr{
-                    c.flp, new AstVarRef{c.flp, vtxp->datap()->doneRVarp, VAccess::READ}, matchRp};
-                AstNodeExpr* const bothp = new AstLogAnd{c.flp, doneLOrp, doneROrp};
-                AstNodeExpr* const oneNowp = new AstLogOr{c.flp, matchLp->cloneTreePure(false),
-                                                          matchRp->cloneTreePure(false)};
-                if (vtxp->datap()->stateSigp) {
-                    VL_DO_DANGLING(vtxp->datap()->stateSigp->deleteTree(),
-                                   vtxp->datap()->stateSigp);
-                }
-                vtxp->datap()->stateSigp = new AstLogAnd{c.flp, bothp, oneNowp};
-                if (vtxp->datap()->stateCountSigp) {
-                    VL_DO_DANGLING(vtxp->datap()->stateCountSigp->deleteTree(),
-                                   vtxp->datap()->stateCountSigp);
-                }
-                vtxp->datap()->stateCountSigp = new AstExtend{
-                    c.flp, vtxp->datap()->stateSigp->cloneTreePure(false), m_u32DTypep->width()};
-            }
-
-            for (V3GraphVertex& vtxr : c.graph.m_graph.vertices()) {
-                SvaStateVertex* const vtxp = static_cast<SvaStateVertex*>(&vtxr);
-                if (vtxp == c.graph.m_startVertexp || vtxp->datap()->stateVarp
-                    || vtxp->datap()->delayRingVarp || vtxp->m_isAndCombiner || vtxp->m_isMatch
-                    || vtxp->m_isRejectSink) {
-                    continue;
-                }
-                AstNodeExpr* nextStatep = nullptr;
-                AstNodeExpr* nextStateCountp = nullptr;
-                AstNodeExpr* nextStateCountOverflowp = nullptr;
-                for (const V3GraphEdge& er : vtxp->inEdges()) {
-                    const SvaTransEdge& te = static_cast<const SvaTransEdge&>(er);
-                    const SvaStateVertex* const fromVtxp = te.fromVtxp();
-                    if (!fromVtxp->datap()->stateSigp) continue;
-                    UASSERT_OBJ(fromVtxp->datap()->stateCountSigp, fromVtxp,
-                                "Link source missing stateCountSig");
-                    AstNodeExpr* const contributionp = andCond(
-                        c.flp, fromVtxp->datap()->stateSigp->cloneTreePure(false), te.m_condp);
-                    nextStatep = orExprs(c.flp, nextStatep, contributionp);
-                    AstNodeExpr* countContributionp
-                        = fromVtxp->datap()->stateCountSigp->cloneTreePure(false);
-                    AstNodeExpr* countContributionOverflowp
-                        = countMatches && fromVtxp->datap()->stateCountOverflowSigp
-                              ? fromVtxp->datap()->stateCountOverflowSigp->cloneTreePure(false)
-                              : nullptr;
-                    if (te.m_condp) {
-                        AstNodeExpr* const enablep = te.m_condp->cloneTreePure(false);
-                        countContributionp
-                            = countMatches
-                                  ? gateCheckedCountp(c.flp, countContributionp,
-                                                      countContributionOverflowp, enablep)
-                                  : addCountp(c.flp, nullptr, countContributionp, enablep);
-                    }
-                    nextStateCountp
-                        = countMatches
-                              ? addCheckedCountp(c.flp, nextStateCountp, countContributionp,
-                                                 nextStateCountOverflowp,
-                                                 countContributionOverflowp)
-                              : addCountp(c.flp, nextStateCountp, countContributionp);
-                }
-                if (vtxp->datap()->stateSigp) {
-                    VL_DO_DANGLING(vtxp->datap()->stateSigp->deleteTree(),
-                                   vtxp->datap()->stateSigp);
-                }
-                vtxp->datap()->stateSigp = nextStatep;
-                if (vtxp->datap()->stateCountSigp) {
-                    VL_DO_DANGLING(vtxp->datap()->stateCountSigp->deleteTree(),
-                                   vtxp->datap()->stateCountSigp);
-                }
-                vtxp->datap()->stateCountSigp = nextStateCountp;
-                if (vtxp->datap()->stateCountOverflowSigp) {
-                    VL_DO_DANGLING(vtxp->datap()->stateCountOverflowSigp->deleteTree(),
-                                   vtxp->datap()->stateCountOverflowSigp);
-                }
-                vtxp->datap()->stateCountOverflowSigp = nextStateCountOverflowp;
-            }
+        // Indexed by the vertex colors numbered in lower()
+        std::vector<LinkVisit> visits(c.graph.m_graph.vertices().size(), LinkVisit::UNVISITED);
+        for (V3GraphVertex& vtxr : c.graph.m_graph.vertices()) {
+            resolveLinkState(c, static_cast<SvaStateVertex*>(&vtxr), visits, countMatches);
         }
     }
 
@@ -2617,9 +2577,8 @@ public:
                     VL_DO_DANGLING(terminalActivep->deleteTree(), terminalActivep);
                 AstNodeExpr* negRejectp = nullptr;
                 if (matchCondp && rejectBasep) {
-                    AstNodeExpr* const sampledCondp = sampled(matchCondp->cloneTreePure(false));
-                    AstNodeExpr* const notCondp = new AstLogNot{flp, sampledCondp};
-                    negRejectp = new AstLogAnd{flp, rejectBasep, notCondp};
+                    negRejectp = new AstLogAnd{flp, rejectBasep,
+                                               new AstLogNot{flp, sampledClone(matchCondp)}};
                 } else if (rejectBasep) {
                     VL_DO_DANGLING(rejectBasep->deleteTree(), rejectBasep);
                 }
@@ -2630,16 +2589,12 @@ public:
             }
             // Negated assert/assume: output = !match.
             AstNodeExpr* matchp = terminalActivep;
-            if (matchCondp) {
-                AstNodeExpr* const sampledCondp = sampled(matchCondp->cloneTreePure(false));
-                matchp = new AstLogAnd{flp, matchp, sampledCondp};
-            }
+            if (matchCondp) matchp = new AstLogAnd{flp, matchp, sampledClone(matchCondp)};
             if (outMatchpp) {
                 AstNodeExpr* notPMatchp = nullptr;
                 if (matchCondp && rejectBasep) {
-                    AstNodeExpr* const sampledCondp = sampled(matchCondp->cloneTreePure(false));
                     notPMatchp = new AstLogAnd{flp, rejectBasep->cloneTreePure(false),
-                                               new AstLogNot{flp, sampledCondp}};
+                                               new AstLogNot{flp, sampledClone(matchCondp)}};
                 } else if (rejectBasep) {
                     notPMatchp = rejectBasep->cloneTreePure(false);
                 }
@@ -2664,26 +2619,20 @@ public:
             if (rejectBasep) VL_DO_DANGLING(rejectBasep->deleteTree(), rejectBasep);
             if (requiredStepRejectp)
                 VL_DO_DANGLING(requiredStepRejectp->deleteTree(), requiredStepRejectp);
-            if (matchCondp) {
-                AstNodeExpr* const sampledCondp = sampled(matchCondp->cloneTreePure(false));
-                return new AstLogAnd{flp, terminalActivep, sampledCondp};
-            }
+            if (matchCondp) return new AstLogAnd{flp, terminalActivep, sampledClone(matchCondp)};
             return terminalActivep;
         }
         // Assert/assume: output = !reject
         AstNodeExpr* rejectp = nullptr;
         if (matchCondp && rejectBasep) {
-            AstNodeExpr* const sampledCondp = sampled(matchCondp->cloneTreePure(false));
-            rejectp = new AstLogAnd{flp, rejectBasep, new AstLogNot{flp, sampledCondp}};
+            rejectp
+                = new AstLogAnd{flp, rejectBasep, new AstLogNot{flp, sampledClone(matchCondp)}};
         } else if (rejectBasep) {
             VL_DO_DANGLING(rejectBasep->deleteTree(), rejectBasep);
         }
         if (outMatchpp) {
             AstNodeExpr* matchExprp = terminalActivep->cloneTreePure(false);
-            if (matchCondp) {
-                AstNodeExpr* const sp = sampled(matchCondp->cloneTreePure(false));
-                matchExprp = new AstLogAnd{flp, matchExprp, sp};
-            }
+            if (matchCondp) matchExprp = new AstLogAnd{flp, matchExprp, sampledClone(matchCondp)};
             *outMatchpp = matchExprp;
         }
         if (terminalActivep) VL_DO_DANGLING(terminalActivep->deleteTree(), terminalActivep);
@@ -2699,6 +2648,7 @@ public:
         , m_u32DTypep{modp->findBasicDType(VBasicDTypeKwd::UINT32)} {}
     ~SvaNfaLowering() {
         V3Stats::addStatSum("Assertions, NFA delay ring edge visits", m_statDelayRingEdgeVisits);
+        V3Stats::addStatSum("Assertions, NFA link edge visits", m_statLinkEdgeVisits);
     }
 
     // Lower NFA graph to synthesizable AstAlways blocks and raw result signals.
@@ -2859,7 +2809,7 @@ public:
         LowerCtx c{flp,        senTreep,      disableExprp, matchCondp,
                    assertType, directiveType, killVarp,     graph};
 
-        // Phase 1: Resolve combinational Links via fixed-point propagation.
+        // Phase 1: Resolve combinational Links.
         AstNodeExpr* const triggerExprp
             = isSeqEvent ? new AstConst{flp, AstConst::BitTrue{}}
                          : assertOnCond(flp, assertp->userType(), assertp->directive());
@@ -2868,7 +2818,7 @@ public:
 
         // Phase 2/2b/2c: Emit NBA register updates and in-place delay-ring writes.
         emitStateRegisterNba(c);
-        emitDelayRingUpdates(c, countMatches);
+        emitDelayRingUpdates(c);
         emitAndCombinerDoneLatchNba(c);
         emitKillAckNba(c);
 
@@ -3039,8 +2989,7 @@ class AssertNfaVisitor final : public VNVisitor {
         AstNodeStmt* splitsp = nullptr;
 
         if (!parts.isFollowedBy) {
-            AstNodeExpr* const vacuousp
-                = new AstLogNot{flp, sampled(parts.triggerExprp->cloneTreePure(false))};
+            AstNodeExpr* const vacuousp = new AstLogNot{flp, sampledClone(parts.triggerExprp)};
             AstNodeStmt* const vacuousBodyp = passsp->cloneTree(false);
             splitsp = newPassOnIf(flp, vacuousp, vacuousBodyp, assertp->userType(),
                                   assertp->directive(), /*vacuous=*/true);
@@ -3071,17 +3020,7 @@ class AssertNfaVisitor final : public VNVisitor {
                 replaceBodyOnBuildError(specp->fileline(), specp, true);
                 return true;
             }
-            for (const AstSenItem* sp = clockedp->sensesp(); sp;
-                 sp = VN_CAST(sp->nextp(), SenItem)) {
-                if (!sp->edgeType().anEdge()) {
-                    clockedp->v3warn(E_UNSUPPORTED,
-                                     "Unsupported: non-edge clocking event on a sequence; "
-                                     "use an edge such as @(posedge clk)");
-                    replaceBodyOnBuildError(specp->fileline(), specp, true);
-                    return true;
-                }
-            }
-            specp->sensesp(clockedp->sensesp()->unlinkFrBackWithNext());
+            specp->addSensesp(clockedp->sensesp()->unlinkFrBackWithNext());
             AstNodeExpr* const bodyp = clockedp->exprp()->unlinkFrBack();
             clockedp->replaceWith(bodyp);
             VL_DO_DANGLING(pushDeletep(clockedp), clockedp);
@@ -3316,6 +3255,14 @@ class AssertNfaVisitor final : public VNVisitor {
     // Returns the PropSpec to lower, or nullptr when fully handled here.
     AstPropSpec* prepareAssertionProp(AstNodeCoverOrAssert* assertp) {
         if (AstPropSpec* const specp = VN_CAST(assertp->propp(), PropSpec)) {
+            // Blackbox only the ranged eventually, leaving surrounding sequences to the NFA.
+            specp->propp()->foreach([this](AstEventually* ep) {
+                if (!ep->loBoundp()) return;
+                ep->v3warn(E_UNSUPPORTED,
+                           "Unsupported: " << ep->verilogKwd() << "[] (in property expression)");
+                ep->replaceWith(new AstConst{ep->fileline(), AstConst::BitTrue{}});
+                VL_DO_DANGLING(pushDeletep(ep), ep);
+            });
             // Leave a chain of property instances to V3AssertPre: the NFA lowering
             // reports one fail for attempts failing in the same cycle, e.g. after a goto
             // repetition antecedent, but each attempt fails (IEEE 1800-2023 16.14.1).
@@ -3374,7 +3321,7 @@ class AssertNfaVisitor final : public VNVisitor {
         const bool countMatches = countsMatches(assertp);
         // Inherit module defaults (IEEE 14.12, 16.15) when assertion has none.
         if (!propp->sensesp() && m_defaultClockingp) {
-            propp->sensesp(m_defaultClockingp->sentreep()->sensesp()->cloneTree(true));
+            propp->addSensesp(m_defaultClockingp->sentreep()->sensesp()->cloneTree(true));
         }
         if (!propp->disablep() && m_defaultDisablep && !isSeqEvent) {
             propp->disablep(m_defaultDisablep->condp()->cloneTreePure(true));

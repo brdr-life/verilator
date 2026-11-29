@@ -967,6 +967,16 @@ class LinkParseVisitor final : public VNVisitor {
     }
     void visit(AstCover* nodep) override { visitIterateNoValueMod(nodep); }
     void visit(AstRestrict* nodep) override { visitIterateNoValueMod(nodep); }
+    void visit(AstPropSpec* nodep) override {
+        cleanFileline(nodep);
+        AstSClocked* const clockedp = VN_CAST(nodep->propp(), SClocked);
+        if (clockedp && !nodep->sensesp()) {
+            nodep->addSensesp(clockedp->sensesp()->unlinkFrBackWithNext());
+            clockedp->replaceWith(clockedp->exprp()->unlinkFrBack());
+            VL_DO_DANGLING(pushDeletep(clockedp), clockedp);
+        }
+        iterateChildren(nodep);
+    }
 
     void visit(AstGenBlock* nodep) override {
         V3Control::applyCoverageBlock(m_modp, nodep);
@@ -1099,6 +1109,11 @@ class LinkParseVisitor final : public VNVisitor {
         iterateChildren(nodep);
         if (VN_IS(nodep->lhsp(), ParseRef) && nodep->lhsp()->name() == "super"
             && VN_IS(nodep->rhsp(), New)) {
+            if (!m_ftaskp || m_ftaskp->name() != "new") {
+                nodep->rhsp()->v3error(
+                    "'super.new' only allowed in a class constructor (IEEE 1800-2023 8.15)");
+                return;
+            }
             // Look for other statements until hit function start
             AstNode* scanp = nodep;
             // Skip over the New's statement
